@@ -20,6 +20,7 @@ struct QuickPastePanelView: View {
     // Keep selection independent of the parent view's layout/scroll identity.
     @ViewState private var selection = HistorySelection()
     @ViewState private var listProxy = QuickPasteListProxy()
+    @ViewState private var fanProxy = QuickPasteFanProxy()
     @StateObject private var inspector: InspectorPresentation
     private var motionPreferences = InspectorMotionPreferences()
     private var reduceMotion: Bool { motionPreferences.reduceMotion }
@@ -177,18 +178,22 @@ struct QuickPastePanelView: View {
                         selection: selection,
                         pasteStack: store.pasteStack,
                         hoverState: carouselHoverState,
+                        fanProxy: fanProxy,
                         isSearchActive: showsFloatingSearch,
                         isBlocked: inspector.blocksBackground,
                         onSelectCenter: { item in selection.itemID = item.id },
                         onPaste: { item in
                             paste(item, plainText: false)
                         },
-                        onInspect: { item in
+                        onPastePlain: { item in
+                            paste(item, plainText: true)
+                        },
+                        onInspect: { item, source in
                             selection.itemID = item.id
                             if inspector.snapshot.itemID == item.id && inspector.snapshot.phase != .closing {
                                 inspector.dismiss(reduceMotion: reduceMotion)
                             } else {
-                                inspector.open(itemID: item.id, reduceMotion: reduceMotion)
+                                inspector.open(itemID: item.id, reduceMotion: reduceMotion, source: source)
                             }
                         },
                         onOpenLibrary: {
@@ -207,6 +212,9 @@ struct QuickPastePanelView: View {
                 }
             }
             .padding(.vertical, 8)
+            .opacity(inspector.blocksBackground ? 0.34 : 1)
+            .scaleEffect(reduceMotion ? 1 : (inspector.blocksBackground ? 0.965 : 1))
+            .animation(reduceMotion ? nil : ClipFlowMotion.pageSwitch, value: inspector.blocksBackground)
             .allowsHitTesting(!inspector.blocksBackground)
             .disabled(inspector.blocksBackground)
             .accessibilityHidden(inspector.blocksBackground)
@@ -435,8 +443,15 @@ struct QuickPastePanelView: View {
     }
 
     private func handleFanKeyCommand(_ command: ListKeyCommand, clips: [ClipboardItem]) -> Bool {
-        guard !inspector.blocksBackground, !clips.isEmpty else { return false }
-        let activeID = carouselHoverState.hoveredID ?? selection.itemID
+        if inspector.blocksBackground {
+            if case .toggleDetails = command {
+                inspector.dismiss(reduceMotion: reduceMotion)
+                return true
+            }
+            return false
+        }
+        guard !clips.isEmpty else { return false }
+        let activeID = carouselHoverState.hoveredID ?? fanProxy.activeCardID?() ?? selection.itemID
         let selected = clips.first(where: { $0.id == activeID })
         switch command {
         case .moveUp, .moveDown:
@@ -450,8 +465,9 @@ struct QuickPastePanelView: View {
             guard clips.indices.contains(index) else { return false }
             paste(clips[index], plainText: false)
         case .toggleDetails:
-            guard let selected else { return false }
-            inspector.open(itemID: selected.id, reduceMotion: reduceMotion)
+            let target = selected ?? clips[0]
+            selection.itemID = target.id
+            inspector.open(itemID: target.id, reduceMotion: reduceMotion, source: fanProxy.sourceAnchor(for: target.id))
         case .showHistory, .showSnippets, .reorder:
             return false
         }

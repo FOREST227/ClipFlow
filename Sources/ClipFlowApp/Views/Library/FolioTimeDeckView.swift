@@ -555,7 +555,7 @@ struct FolioTimeDeckView: View {
                     .allowsHitTesting(
                         isExtractingCard
                             ? true
-                            : (!extraction.isActive && !scrollModel.isInteracting && slotDelta >= -4.35 && slotDelta <= 5.35)
+                            : (!extraction.isActive && !isLongGliding && slotDelta >= -4.35 && slotDelta <= 5.35)
                     )
                     .animation(
                         (reduceMotion || scrollModel.isInteracting) ? nil : .spring(response: 0.24, dampingFraction: 0.86),
@@ -892,6 +892,7 @@ struct FolioTimeDeckView: View {
 
                     // Single Primary Action Button
                     Button {
+                        scrollModel.stopImmediately()
                         onPasteItem(item)
                     } label: {
                         HStack(spacing: 3) {

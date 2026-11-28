@@ -364,6 +364,215 @@ final class FolioTimeDeckTests: XCTestCase {
             }
         }
     }
+
+    func testQuickPasteCarouselClickPastesImmediatelyWhileScrollingAndBrakesMomentum() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.orderFront(nil)
+        defer { window.close() }
+
+        let model = CarouselScrollModel()
+        model.jump(to: 1)
+        // Put the carousel mid-scroll / mid-momentum (`isInteracting == true`) at a fractional progress.
+        model.applyContinuousDelta(0.38, isMomentum: false, maxIndex: 5, reduceMotion: false) { _ in }
+        XCTAssertTrue(model.isInteracting)
+        XCTAssertEqual(model.progress, 1.38, accuracy: 0.001)
+
+        let monitor = CarouselPointerMonitorView(frame: NSRect(x: 0, y: 0, width: 640, height: 320))
+        monitor.stageSize = CGSize(width: 640, height: 320)
+        monitor.cardWidth = 188
+        monitor.cardHeight = 256
+        monitor.innerOffset = 118
+        monitor.outerOffset = 195
+        monitor.isInteracting = model.isInteracting
+        monitor.focusedSlotDelta = 0
+        window.contentView?.addSubview(monitor)
+        defer { monitor.removeFromSuperview() }
+
+        let ids = (0..<5).map { _ in UUID() }
+        monitor.focusedTargetID = ids[1]
+        monitor.targets = ids.enumerated().map { idx, id in
+            CarouselHitTarget(id: id, delta: CGFloat(idx) - model.progress)
+        }
+
+        var brakeCount = 0
+        var pasted: [(UUID, Bool)] = []
+        monitor.onBrakeScroll = {
+            brakeCount += 1
+            model.stopImmediately()
+        }
+        monitor.onPasteCard = { id, plain in
+            pasted.append((id, plain))
+        }
+
+        // Click the center-most moving card (index 1, delta = -0.38) while scrolling has NOT stopped.
+        let centerCardX = 320 + QuickPasteFanDeckView.interpolatedX(slotDelta: -0.38, inner: 118, outer: 195)
+        let centerClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: centerCardX, y: 160),
+            modifierFlags: [],
+            timestamp: 10,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        XCTAssertTrue(monitor.handleLeftMouseDown(centerClick), "Clicking a card while scrolling must be consumed and never dismiss the panel")
+        XCTAssertEqual(brakeCount, 1)
+        XCTAssertFalse(model.isInteracting, "Click must immediately brake in-flight scrolling")
+        XCTAssertTrue(model.ignoringMomentumTail, "Trailing momentum events must be ignored after click-brake")
+        XCTAssertEqual(pasted.count, 1)
+        XCTAssertEqual(pasted.first?.0, ids[1])
+        XCTAssertEqual(pasted.first?.1, false)
+
+        // Trailing momentum delta after click-brake must NOT shift progress.
+        let frozenProgress = model.progress
+        model.applyContinuousDelta(0.5, isMomentum: true, maxIndex: 5, reduceMotion: false) { _ in }
+        XCTAssertEqual(model.progress, frozenProgress, accuracy: 0.0001)
+
+        // Clicking a wing card (index 2, delta = +0.62) also pastes that exact wing card.
+        let wingCardX = 320 + QuickPasteFanDeckView.interpolatedX(slotDelta: 0.62, inner: 118, outer: 195) + 50
+        let wingClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: wingCardX, y: 160),
+            modifierFlags: [.shift],
+            timestamp: 11,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        ))
+        XCTAssertTrue(monitor.handleLeftMouseDown(wingClick))
+        XCTAssertEqual(pasted.count, 2)
+        XCTAssertEqual(pasted[1].0, ids[2])
+        XCTAssertEqual(pasted[1].1, true, "Shift+click on a carousel card must trigger plain-text paste")
+    }
+
+    func testQuickPasteCarouselQueueButtonControlClickAndEmptySpaceRouting() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.orderFront(nil)
+        defer { window.close() }
+
+        let monitor = CarouselPointerMonitorView(frame: NSRect(x: 0, y: 0, width: 640, height: 320))
+        monitor.stageSize = CGSize(width: 640, height: 320)
+        monitor.cardWidth = 188
+        monitor.cardHeight = 256
+        monitor.innerOffset = 118
+        monitor.outerOffset = 195
+        monitor.isInteracting = false
+        monitor.focusedSlotDelta = 0
+        window.contentView?.addSubview(monitor)
+        defer { monitor.removeFromSuperview() }
+
+        let centerID = UUID()
+        monitor.focusedTargetID = centerID
+        monitor.targets = [CarouselHitTarget(id: centerID, delta: 0)]
+
+        var pasted: [UUID] = []
+        var toggled: [UUID] = []
+        var pinned: [UUID] = []
+        monitor.onPasteCard = { id, _ in pasted.append(id) }
+        monitor.onToggleQueueCard = { id in toggled.append(id) }
+        monitor.onTogglePinCard = { id in pinned.append(id) }
+
+        // Center card top-left in flipped SwiftUI coords: x = 320 - 94 = 226, y = (160 - 10) - 128 = 22.
+        // Pin button sits at card-local x in [72, 96], y in [220, 244] -> stage flipped (310, 254), AppKit y = 66.
+        let pinClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 310, y: 66),
+            modifierFlags: [],
+            timestamp: 19,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        XCTAssertTrue(monitor.handleLeftMouseDown(pinClick))
+        XCTAssertEqual(pinned, [centerID], "Clicking pin button must toggle pin instead of pasting")
+        XCTAssertTrue(toggled.isEmpty)
+        XCTAssertTrue(pasted.isEmpty)
+
+        // Queue button (+) sits at card-local x in [100, 124], y in [220, 244] -> stage flipped (338, 254).
+        // In AppKit bottom-up window coords: y = 320 - 254 = 66.
+        let queueClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 338, y: 66),
+            modifierFlags: [],
+            timestamp: 20,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        XCTAssertTrue(monitor.handleLeftMouseDown(queueClick))
+        XCTAssertEqual(toggled, [centerID], "Clicking + button must toggle Paste Stack instead of pasting")
+        XCTAssertTrue(pasted.isEmpty)
+
+        // Inspector source anchor resolves exact window rect and drives real expand morph (not identity).
+        let proxy = QuickPasteFanProxy()
+        proxy.monitor = monitor
+        let anchor = try XCTUnwrap(proxy.sourceAnchor(for: centerID))
+        let sourceRect = try XCTUnwrap(anchor.rectInWindow())
+        XCTAssertEqual(sourceRect.width, 188, accuracy: 0.5)
+        XCTAssertEqual(sourceRect.height, 256, accuracy: 0.5)
+        let destination = CGRect(x: 140, y: 12, width: 360, height: 394)
+        let openingTransform = InspectorShellTransform.resolve(
+            progress: 0.0,
+            sourceRectInWindow: sourceRect,
+            destinationRectInWindow: destination,
+            reduceMotion: false
+        )
+        XCTAssertNotEqual(openingTransform, .identity, "Quick Paste detail drawer must morph out of the source card")
+        XCTAssertEqual(openingTransform.scaleX, 188.0 / 360.0, accuracy: 0.01)
+        XCTAssertEqual(openingTransform.scaleY, 256.0 / 394.0, accuracy: 0.01)
+
+        // Control+click must pass through untouched so macOS context menu opens.
+        let controlClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 320, y: 160),
+            modifierFlags: [.control],
+            timestamp: 21,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        ))
+        XCTAssertFalse(monitor.handleLeftMouseDown(controlClick))
+        XCTAssertTrue(pasted.isEmpty)
+
+        // Clicking empty transparent space far outside cards must pass through so backdrop dismisses HUD.
+        let emptyClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 16, y: 16),
+            modifierFlags: [],
+            timestamp: 22,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 1
+        ))
+        XCTAssertFalse(monitor.handleLeftMouseDown(emptyClick))
+        XCTAssertTrue(pasted.isEmpty)
+    }
 }
 
 private final class TestScrollWheelEvent: NSEvent {

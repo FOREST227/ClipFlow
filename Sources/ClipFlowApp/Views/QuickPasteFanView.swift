@@ -8,6 +8,19 @@ final class CarouselHoverState: ObservableObject {
     @Published var hoveredID: UUID?
 }
 
+/// Bridges `QuickPastePanelView` keyboard/menu commands to the live floating fan geometry
+/// so detail inspection morphs directly out of (and back into) the exact source card.
+@MainActor
+final class QuickPasteFanProxy {
+    weak var monitor: CarouselPointerMonitorView?
+    var activeCardID: (() -> UUID?)?
+
+    func sourceAnchor(for itemID: UUID) -> InspectorSourceAnchor? {
+        guard let rect = monitor?.cardRectInWindow(for: itemID) else { return nil }
+        return InspectorSourceAnchor(rectInWindow: rect)
+    }
+}
+
 /// Dedicated continuous scroll progress model (`0.0 ... items.count - 1`).
 /// Drives 1:1 finger tracking during MacBook trackpad swipes + velocity-continuous analytical
 /// critically-damped spring settling at native display refresh rate (zero dead-pause, zero SwiftUI chord jump).
@@ -45,6 +58,23 @@ final class CarouselScrollModel: ObservableObject {
         isInteracting = false
         velocity = 0
         progress = CGFloat(index)
+    }
+
+    /// Immediately halts any in-flight trackpad momentum, pending auto-snap, or spring loop
+    /// at the current visual position so a click mid-scroll locks onto the exact card under the pointer.
+    func stopImmediately() {
+        ignoringMomentumTail = true
+        stopSpring()
+        cancelAutoSnap()
+        velocity = 0
+        lastDeltaTimestamp = 0
+        if isInteracting {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isInteracting = false
+            }
+        }
     }
 
     /// Continuous 1:1 fractional scrubbing (e.g. dragging the right-side Folio Time Dial).
@@ -188,7 +218,7 @@ final class CarouselScrollModel: ObservableObject {
             return
         }
 
-        scheduleAutoSnap(maxIndex: maxIndex, delay: 0.14, reduceMotion: reduceMotion, onSettle: onSettle)
+        scheduleAutoSnap(maxIndex: maxIndex, delay: 0.075, reduceMotion: reduceMotion, onSettle: onSettle)
     }
 
     func finishGesture(maxIndex: Int, reduceMotion: Bool, onSettle: @escaping (Int) -> Void) {
@@ -224,7 +254,7 @@ final class CarouselScrollModel: ObservableObject {
         lastFrameTimestamp = now
 
         // Exact analytical critically-damped spring (zero overshoot, unconditionally stable at any FPS)
-        let omega: CGFloat = 16.5
+        let omega: CGFloat = 19.0
         let disp = progress - target
         let decay = exp(-omega * dt)
         let c2 = velocity + omega * disp
@@ -238,7 +268,7 @@ final class CarouselScrollModel: ObservableObject {
         }
         velocity = newVel
 
-        if abs(newDisp) < 0.002 && abs(newVel) < 0.025 {
+        if abs(newDisp) < 0.006 && abs(newVel) < 0.08 {
             let finalIndex = Int(round(target))
             let callback = settleCallback
             stopSpring()
@@ -289,11 +319,13 @@ struct QuickPasteFanDeckView: View {
     @ObservedObject var selection: HistorySelection
     @ObservedObject var pasteStack: PasteStackState
     @ObservedObject var hoverState: CarouselHoverState
+    var fanProxy: QuickPasteFanProxy? = nil
     let isSearchActive: Bool
     var isBlocked: Bool = false
     let onSelectCenter: (ClipboardItem) -> Void
     let onPaste: (ClipboardItem) -> Void
-    let onInspect: (ClipboardItem) -> Void
+    var onPastePlain: ((ClipboardItem) -> Void)? = nil
+    let onInspect: (ClipboardItem, InspectorSourceAnchor?) -> Void
     let onOpenLibrary: () -> Void
     let onToggleSearch: () -> Void
 
@@ -390,12 +422,23 @@ struct QuickPasteFanDeckView: View {
                             width: cardWidth,
                             height: cardHeight,
                             onToggleQueue: {
-                                withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
-                                    pasteStack.toggle(entry.item.id)
-                                }
+                                toggleQueue(itemID: entry.item.id)
+                            },
+                            onTogglePin: {
+                                togglePin(itemID: entry.item.id)
                             },
                             onPaste: { onPaste(entry.item) },
-                            onInspect: { onInspect(entry.item) },
+                            onPastePlain: {
+                                if let onPastePlain {
+                                    onPastePlain(entry.item)
+                                } else {
+                                    onPaste(entry.item)
+                                }
+                            },
+                            onInspect: {
+                                scrollModel.stopImmediately()
+                                onInspect(entry.item, fanProxy?.sourceAnchor(for: entry.item.id))
+                            },
                             onCopy: { _ = ClipFlowRuntime.shared.copyToClipboard(entry.item) }
                         )
                         .scaleEffect(cardScale)
@@ -403,7 +446,7 @@ struct QuickPasteFanDeckView: View {
                         .opacity(cardVisibleOpacity)
                         .offset(x: xOffset, y: yOffset)
                         .zIndex(zOrder)
-                        .allowsHitTesting(absSlot <= 2.35 && !scrollModel.isInteracting)
+                        .allowsHitTesting(absSlot <= 2.35)
                         .animation(
                             (reduceMotion || scrollModel.isInteracting) ? nil : Self.focusWaveAnimation,
                             value: hoverState.hoveredID
@@ -413,17 +456,23 @@ struct QuickPasteFanDeckView: View {
                 .frame(width: proxy.size.width, height: proxy.size.height, alignment: .center)
                 .background(
                     CarouselPointerMonitor(
+                        fanProxy: fanProxy,
+                        activeCardIDProvider: {
+                            guard items.indices.contains(activeCenterIndex) else { return items.first?.id }
+                            return items[activeCenterIndex].id
+                        },
                         stageSize: proxy.size,
                         cardWidth: cardWidth,
                         cardHeight: cardHeight,
                         innerOffset: innerOffset,
                         outerOffset: outerOffset,
                         reduceMotion: reduceMotion,
-                        focusedSlotDelta: (scrollModel.isInteracting || isBlocked) ? 0 : (CGFloat(focusedIdx) - progress),
+                        focusedSlotDelta: isBlocked ? 0 : (focusPos - progress),
+                        focusedTargetID: isBlocked ? nil : (items.indices.contains(focusedIdx) ? items[focusedIdx].id : nil),
                         hoveredID: hoverState.hoveredID,
                         isInteracting: scrollModel.isInteracting,
                         isBlocked: isBlocked,
-                        targets: (scrollModel.isInteracting || isBlocked) ? [] : visibleEntries.compactMap { entry in
+                        targets: isBlocked ? [] : visibleEntries.compactMap { entry in
                             let delta = CGFloat(entry.index) - progress
                             guard abs(delta) <= 2.35 else { return nil }
                             return CarouselHitTarget(id: entry.item.id, delta: delta)
@@ -433,6 +482,24 @@ struct QuickPasteFanDeckView: View {
                             if hoverState.hoveredID != nextID {
                                 hoverState.hoveredID = nextID
                             }
+                        },
+                        onBrakeScroll: {
+                            scrollModel.stopImmediately()
+                        },
+                        onPasteCard: { itemID, plainText in
+                            scrollModel.stopImmediately()
+                            guard let item = items.first(where: { $0.id == itemID }) else { return }
+                            if plainText, let onPastePlain {
+                                onPastePlain(item)
+                            } else {
+                                onPaste(item)
+                            }
+                        },
+                        onToggleQueueCard: { itemID in
+                            toggleQueue(itemID: itemID)
+                        },
+                        onTogglePinCard: { itemID in
+                            togglePin(itemID: itemID)
                         },
                         onScrollBegan: {
                             scrollModel.beginNewTouch()
@@ -485,6 +552,12 @@ struct QuickPasteFanDeckView: View {
             }
         }
         .onChangeBackward(of: selection.itemID) {
+            let idx = selectionIndex
+            if !scrollModel.isInteracting, Int(round(scrollModel.progress)) != idx {
+                scrollModel.animateTo(index: idx, maxIndex: max(0, items.count - 1), reduceMotion: reduceMotion)
+            }
+        }
+        .onChangeBackward(of: selectionIndex) {
             let idx = selectionIndex
             if !scrollModel.isInteracting, Int(round(scrollModel.progress)) != idx {
                 scrollModel.animateTo(index: idx, maxIndex: max(0, items.count - 1), reduceMotion: reduceMotion)
@@ -575,6 +648,24 @@ struct QuickPasteFanDeckView: View {
         guard items.indices.contains(index) else { return }
         if selection.itemID != items[index].id {
             onSelectCenter(items[index])
+        }
+    }
+
+    private func toggleQueue(itemID: UUID) {
+        scrollModel.stopImmediately()
+        withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
+            pasteStack.toggle(itemID)
+        }
+    }
+
+    private func togglePin(itemID: UUID) {
+        scrollModel.stopImmediately()
+        hoverState.hoveredID = nil
+        if let item = items.first(where: { $0.id == itemID }) {
+            onSelectCenter(item)
+        }
+        withAnimation(reduceMotion ? nil : ClipFlowMotion.pinBounce) {
+            store.togglePin(itemID)
         }
     }
 
@@ -789,6 +880,14 @@ private struct BakedCarouselCardShell: View, Equatable {
 // MARK: - Individual Floating Card (Baked Metal Shell + GPU Tint/Border + Live Interactive Footer)
 
 private struct FloatingCarouselCard: View {
+    static let footerHorizontalPadding: CGFloat = 12
+    static let footerBottomPadding: CGFloat = 12
+    static let actionButtonHeight: CGFloat = 24
+    static let pinButtonWidth: CGFloat = 24
+    static let queueButtonWidth: CGFloat = 24
+    static let pasteButtonWidth: CGFloat = 48
+    static let actionSpacing: CGFloat = 4
+
     let item: ClipboardItem
     let index: Int
     let focusDist: CGFloat
@@ -801,7 +900,9 @@ private struct FloatingCarouselCard: View {
     let width: CGFloat
     let height: CGFloat
     let onToggleQueue: () -> Void
+    let onTogglePin: () -> Void
     let onPaste: () -> Void
+    let onPastePlain: () -> Void
     let onInspect: () -> Void
     let onCopy: () -> Void
 
@@ -851,12 +952,32 @@ private struct FloatingCarouselCard: View {
 
                 Spacer(minLength: 2)
 
-                HStack(spacing: 4) {
+                HStack(spacing: Self.actionSpacing) {
+                    Button(action: onTogglePin) {
+                        Image(systemName: item.pinned ? "pin.fill" : "pin")
+                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
+                            .foregroundStyle(item.pinned ? ClipCategory.pinned.labelColor(for: colorScheme) : Color.primary.opacity(0.80))
+                            .frame(width: Self.pinButtonWidth, height: Self.actionButtonHeight)
+                            .background(
+                                item.pinned
+                                    ? ClipCategory.pinned.tint.opacity(0.14)
+                                    : FolioTheme.recessedWell(for: colorScheme),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.pinned ? "取消置顶" : "置顶卡片")
+                    .accessibilityLabel(item.pinned ? "取消置顶" : "置顶卡片")
+
                     Button(action: onToggleQueue) {
                         Image(systemName: isQueued ? "checkmark" : "plus")
                             .font(.system(size: ClipFlowType.mono, weight: .semibold))
                             .foregroundStyle(isQueued ? FolioTheme.sageAccent(for: colorScheme) : Color.primary.opacity(0.80))
-                            .frame(width: 24, height: 24)
+                            .frame(width: Self.queueButtonWidth, height: Self.actionButtonHeight)
                             .background(
                                 isQueued
                                     ? FolioTheme.sageAccent(for: colorScheme).opacity(0.14)
@@ -878,8 +999,7 @@ private struct FloatingCarouselCard: View {
                         }
                         .font(.system(size: ClipFlowType.mono, weight: .semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
+                        .frame(width: Self.pasteButtonWidth, height: Self.actionButtonHeight)
                         .background(accent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -887,8 +1007,8 @@ private struct FloatingCarouselCard: View {
                 .opacity(focusEmphasis)
                 .allowsHitTesting(isInteractiveFocus)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+            .padding(.horizontal, Self.footerHorizontalPadding)
+            .padding(.bottom, Self.footerBottomPadding)
             .frame(width: width)
         }
         .frame(width: width, height: height)
@@ -896,7 +1016,11 @@ private struct FloatingCarouselCard: View {
         .onTapGesture { onPaste() }
         .contextMenu {
             Button("粘贴") { onPaste() }
+            if PlainTextPaste.canPasteAsPlainText(item) {
+                Button(PlainTextPaste.pasteTitle) { onPastePlain() }
+            }
             Button("查看详情 (空格)") { onInspect() }
+            Button(item.pinned ? "取消置顶" : "置顶卡片") { onTogglePin() }
             Button("复制") { onCopy() }
             Button(isQueued ? "移出顺序粘贴" : "加入顺序粘贴") { onToggleQueue() }
         }
@@ -952,12 +1076,25 @@ private struct FloatingDockIconButton: View {
 
 // MARK: - Global-Coordinate Hover Hit-Testing + Continuous Trackpad/Wheel Scroll Driver
 
-private struct CarouselHitTarget: Equatable {
+struct CarouselHitTarget: Equatable {
     let id: UUID
     let delta: CGFloat
 }
 
+private enum CarouselCardHitAction {
+    case paste
+    case toggleQueue
+    case togglePin
+}
+
+private struct CarouselCardHitResult {
+    let id: UUID
+    let action: CarouselCardHitAction
+}
+
 private struct CarouselPointerMonitor: NSViewRepresentable {
+    var fanProxy: QuickPasteFanProxy? = nil
+    var activeCardIDProvider: (() -> UUID?)? = nil
     let stageSize: CGSize
     let cardWidth: CGFloat
     let cardHeight: CGFloat
@@ -965,11 +1102,16 @@ private struct CarouselPointerMonitor: NSViewRepresentable {
     let outerOffset: CGFloat
     let reduceMotion: Bool
     let focusedSlotDelta: CGFloat
+    let focusedTargetID: UUID?
     let hoveredID: UUID?
     let isInteracting: Bool
     let isBlocked: Bool
     let targets: [CarouselHitTarget]
     let onHoverChanged: (UUID?) -> Void
+    let onBrakeScroll: () -> Void
+    let onPasteCard: (UUID, Bool) -> Void
+    let onToggleQueueCard: (UUID) -> Void
+    let onTogglePinCard: (UUID) -> Void
     let onScrollBegan: () -> Void
     let onContinuousScroll: (CGFloat, Bool) -> Void
     let onScrollEnded: () -> Void
@@ -982,6 +1124,9 @@ private struct CarouselPointerMonitor: NSViewRepresentable {
     }
 
     func updateNSView(_ view: CarouselPointerMonitorView, context: Context) {
+        let wasInteracting = view.isInteracting
+        fanProxy?.monitor = view
+        fanProxy?.activeCardID = activeCardIDProvider
         view.stageSize = stageSize
         view.cardWidth = cardWidth
         view.cardHeight = cardHeight
@@ -989,15 +1134,23 @@ private struct CarouselPointerMonitor: NSViewRepresentable {
         view.outerOffset = outerOffset
         view.reduceMotion = reduceMotion
         view.focusedSlotDelta = focusedSlotDelta
+        view.focusedTargetID = focusedTargetID
         view.currentHoveredID = hoveredID
         view.isInteracting = isInteracting
         view.isBlocked = isBlocked
         view.targets = targets
         view.onHoverChanged = onHoverChanged
+        view.onBrakeScroll = onBrakeScroll
+        view.onPasteCard = onPasteCard
+        view.onToggleQueueCard = onToggleQueueCard
+        view.onTogglePinCard = onTogglePinCard
         view.onScrollBegan = onScrollBegan
         view.onContinuousScroll = onContinuousScroll
         view.onScrollEnded = onScrollEnded
         view.onDiscreteStep = onDiscreteStep
+        if wasInteracting && !isInteracting && !isBlocked {
+            view.evaluatePointerLocationIfVisible()
+        }
     }
 
     static func dismantleNSView(_ view: CarouselPointerMonitorView, coordinator: ()) {
@@ -1014,6 +1167,7 @@ final class CarouselPointerMonitorView: NSView {
     var outerOffset: CGFloat = 195
     var reduceMotion = false
     var focusedSlotDelta: CGFloat = 0
+    var focusedTargetID: UUID?
     var currentHoveredID: UUID?
     var isInteracting = false
     var isBlocked = false {
@@ -1021,11 +1175,16 @@ final class CarouselPointerMonitorView: NSView {
             if isBlocked {
                 pendingExitWork?.cancel()
                 pendingExitWork = nil
+                swallowingMouseUp = false
             }
         }
     }
-    fileprivate var targets: [CarouselHitTarget] = []
+    var targets: [CarouselHitTarget] = []
     var onHoverChanged: (UUID?) -> Void = { _ in }
+    var onBrakeScroll: () -> Void = {}
+    var onPasteCard: (UUID, Bool) -> Void = { _, _ in }
+    var onToggleQueueCard: (UUID) -> Void = { _ in }
+    var onTogglePinCard: (UUID) -> Void = { _ in }
     var onScrollBegan: () -> Void = {}
     var onContinuousScroll: (CGFloat, Bool) -> Void = { _, _ in }
     var onScrollEnded: () -> Void = {}
@@ -1035,6 +1194,7 @@ final class CarouselPointerMonitorView: NSView {
     private var trackingArea: NSTrackingArea?
     private var pendingExitWork: DispatchWorkItem?
     private var lastDiscreteTime: TimeInterval = 0
+    private var swallowingMouseUp = false
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -1063,14 +1223,31 @@ final class CarouselPointerMonitorView: NSView {
         stop()
         guard let window else { return }
         window.acceptsMouseMovedEvents = true
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .mouseMoved]) { [weak self] event in
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .mouseMoved, .leftMouseDown, .leftMouseUp]) { [weak self] event in
             guard let self else { return event }
-            if event.type == .mouseMoved {
+            switch event.type {
+            case .mouseMoved:
                 self.evaluatePointerLocation()
                 return event
+            case .leftMouseDown:
+                self.swallowingMouseUp = false
+                return self.handleLeftMouseDown(event) ? nil : event
+            case .leftMouseUp:
+                if self.swallowingMouseUp {
+                    self.swallowingMouseUp = false
+                    return nil
+                }
+                return event
+            case .scrollWheel:
+                return self.handleScroll(event) ? nil : event
+            default:
+                return event
             }
-            return self.handleScroll(event) ? nil : event
         }
+    }
+
+    func evaluatePointerLocationIfVisible() {
+        evaluatePointerLocation()
     }
 
     private func evaluatePointerLocation() {
@@ -1084,15 +1261,72 @@ final class CarouselPointerMonitorView: NSView {
         }
 
         let point = CGPoint(x: local.x, y: bounds.height - local.y)
-        if let hitID = hitTestCard(at: point) {
+        if let hit = hitTestCardDetail(at: point) {
             pendingExitWork?.cancel()
             pendingExitWork = nil
-            if hitID != currentHoveredID {
-                onHoverChanged(hitID)
+            if hit.id != currentHoveredID {
+                onHoverChanged(hit.id)
             }
         } else {
             scheduleExitClear()
         }
+    }
+
+    /// Deterministic AppKit card click routing: works identically whether cards are stationary,
+    /// mid-hover-bloom, or actively scrolling/settling at 120Hz (never falls through to backdrop dismiss).
+    @discardableResult
+    func handleLeftMouseDown(_ event: NSEvent) -> Bool {
+        guard !isBlocked,
+              let window,
+              window.isVisible,
+              event.windowNumber == window.windowNumber,
+              !isHiddenOrHasHiddenAncestor,
+              !event.modifierFlags.contains(.control) else {
+            return false
+        }
+
+        let local = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(local) else { return false }
+
+        let point = CGPoint(x: local.x, y: bounds.height - local.y)
+        guard let hit = hitTestCardDetail(at: point, extraPadding: isInteracting ? 6 : 4) else {
+            return false
+        }
+
+        swallowingMouseUp = true
+        onBrakeScroll()
+        switch hit.action {
+        case .toggleQueue:
+            onToggleQueueCard(hit.id)
+        case .togglePin:
+            onTogglePinCard(hit.id)
+        case .paste:
+            onPasteCard(hit.id, PlainTextPaste.isPlainTextClick(event.modifierFlags))
+        }
+        return true
+    }
+
+    /// Returns the card's current visual bounding rect in AppKit bottom-up window coordinates,
+    /// anchoring `HUDInspectorOverlay`'s expand/collapse morph directly onto the source card.
+    func cardRectInWindow(for itemID: UUID) -> CGRect? {
+        guard stageSize.width > 0, stageSize.height > 0, window != nil else { return nil }
+        let target = targets.first(where: { $0.id == itemID })
+            ?? CarouselHitTarget(id: itemID, delta: 0)
+        let slotDelta = target.delta
+        let focusDelta = slotDelta - focusedSlotDelta
+        let focusDist = abs(focusDelta)
+        let xOffset = QuickPasteFanDeckView.interpolatedX(slotDelta: slotDelta, inner: innerOffset, outer: outerOffset)
+        let yOffset = reduceMotion ? 0 : QuickPasteFanDeckView.interpolatedY(focusDist: focusDist)
+        let scale = QuickPasteFanDeckView.interpolatedScale(focusDist: focusDist)
+        let w = cardWidth * scale
+        let h = cardHeight * scale
+        let centerX = stageSize.width / 2 + xOffset
+        let centerY = stageSize.height / 2 + yOffset
+        let bottomUpY = bounds.height - (centerY + h / 2)
+        let localRect = CGRect(x: centerX - w / 2, y: bottomUpY, width: w, height: h)
+        let rect = convert(localRect, to: nil)
+        guard !rect.isNull, rect.width > 1, rect.height > 1 else { return nil }
+        return rect
     }
 
     private func scheduleExitClear() {
@@ -1106,20 +1340,25 @@ final class CarouselPointerMonitorView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
     }
 
-    private func hitTestCard(at point: CGPoint) -> UUID? {
+    private func hitTestCardDetail(at point: CGPoint, extraPadding: CGFloat = 3) -> CarouselCardHitResult? {
         guard stageSize.width > 0, stageSize.height > 0 else { return nil }
         let ordered = targets.sorted { lhs, rhs in
-            abs(lhs.delta - focusedSlotDelta) < abs(rhs.delta - focusedSlotDelta)
+            let lhsDist = abs(lhs.delta - focusedSlotDelta)
+            let rhsDist = abs(rhs.delta - focusedSlotDelta)
+            if abs(lhsDist - rhsDist) > 0.0001 {
+                return lhsDist < rhsDist
+            }
+            return lhs.delta > rhs.delta
         }
         for target in ordered {
-            if pointHits(point, target: target) {
-                return target.id
+            if let hit = evaluateHit(point, target: target, extraPadding: extraPadding) {
+                return hit
             }
         }
         return nil
     }
 
-    private func pointHits(_ point: CGPoint, target: CarouselHitTarget) -> Bool {
+    private func evaluateHit(_ point: CGPoint, target: CarouselHitTarget, extraPadding: CGFloat) -> CarouselCardHitResult? {
         let slotDelta = target.delta
         let focusDelta = slotDelta - focusedSlotDelta
         let focusDist = abs(focusDelta)
@@ -1134,8 +1373,10 @@ final class CarouselPointerMonitorView: NSView {
         let centerX = stageSize.width / 2 + xOffset
         let centerY = stageSize.height / 2 + yOffset
 
+        // Exact inverse of `.scaleEffect(scale)` followed by `.rotationEffect(.degrees(angleDeg), anchor: .bottom)`
+        // (SwiftUI rotates around the unscaled layout frame's bottom edge at `centerY + cardHeight / 2`).
         let pivotX = centerX
-        let pivotY = centerY + h / 2
+        let pivotY = centerY + cardHeight / 2
 
         let dx = point.x - pivotX
         let dy = point.y - pivotY
@@ -1145,7 +1386,34 @@ final class CarouselPointerMonitorView: NSView {
         let rx = dx * cosA - dy * sinA
         let ry = dx * sinA + dy * cosA
 
-        return abs(rx) <= (w / 2 + 3) && ry >= -(h + 3) && ry <= 3
+        let ux = rx
+        let uy = ry + cardHeight / 2
+        guard abs(ux) <= (w / 2 + extraPadding) && abs(uy) <= (h / 2 + extraPadding) else {
+            return nil
+        }
+
+        var action: CarouselCardHitAction = .paste
+        if target.id == focusedTargetID && focusDist < 0.25 && scale > 0.01 {
+            let localX = ux / scale + cardWidth / 2
+            let localY = uy / scale + cardHeight / 2
+            let queueMaxX = cardWidth - FloatingCarouselCard.footerHorizontalPadding
+                - FloatingCarouselCard.pasteButtonWidth - FloatingCarouselCard.actionSpacing
+            let queueMinX = queueMaxX - FloatingCarouselCard.queueButtonWidth
+            let pinMaxX = queueMinX - FloatingCarouselCard.actionSpacing
+            let pinMinX = pinMaxX - FloatingCarouselCard.pinButtonWidth
+            let buttonMaxY = cardHeight - FloatingCarouselCard.footerBottomPadding
+            let buttonMinY = buttonMaxY - FloatingCarouselCard.actionButtonHeight
+            let slop: CGFloat = 2
+            if localY >= buttonMinY - slop && localY <= buttonMaxY + slop {
+                if localX >= queueMinX - slop && localX <= queueMaxX + slop {
+                    action = .toggleQueue
+                } else if localX >= pinMinX - slop && localX <= pinMaxX + slop {
+                    action = .togglePin
+                }
+            }
+        }
+
+        return CarouselCardHitResult(id: target.id, action: action)
     }
 
     @discardableResult
@@ -1202,6 +1470,7 @@ final class CarouselPointerMonitorView: NSView {
     func stop() {
         pendingExitWork?.cancel()
         pendingExitWork = nil
+        swallowingMouseUp = false
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
             self.eventMonitor = nil

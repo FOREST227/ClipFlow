@@ -15,8 +15,9 @@ extension ClipFlowStore {
             cloudSyncLoopTask?.cancel()
             iCloudSyncEnabled = false
             defaults.set(false, forKey: Keys.iCloudSyncEnabled)
-            iCloudSyncPhase = .disabled
-            lastCaptureStatus = "已关闭文稿目录同步"
+            activeCloudSyncTask?.cancel()
+            iCloudSyncPhase = activeCloudSyncTask == nil ? .disabled : .stopping
+            lastCaptureStatus = activeCloudSyncTask == nil ? "已关闭文稿目录同步" : "正在停止文稿目录同步"
         }
     }
 
@@ -26,11 +27,11 @@ extension ClipFlowStore {
         switch iCloudSyncPhase {
         case .disabled, .pending:
             return ClipFlowPalette.secondaryText(for: colorScheme)
-        case .syncing:
+        case .syncing, .stopping:
             return ClipCategory.pinned.labelColor(for: colorScheme)
         case .active:
             return ClipCategory.images.labelColor(for: colorScheme)
-        case .unavailable, .failed:
+        case .unavailable, .failed, .partial:
             return ClipCategory.protected.labelColor(for: colorScheme)
         }
     }
@@ -38,7 +39,11 @@ extension ClipFlowStore {
     var iCloudSyncDetail: String {
         switch iCloudSyncPhase {
         case .disabled:
-            return "将普通文本、图片历史和常用片段镜像到“文稿/ClipFlow”。如果系统已开启 iCloud Drive 的“桌面与文稿文件夹”，这些内容会随系统同步。从敏感记录保存的片段只留在本机。"
+            return "仅将普通纯文本、图片和可同步片段写入“文稿/ClipFlow”。如果系统已开启 iCloud Drive 的“桌面与文稿文件夹”，这些内容会随系统同步。富文本格式、原生表格数据、文件引用和受保护片段仅留本机。"
+        case .stopping:
+            return "已停止新任务，正在等待已有的文件操作结束。已写出的副本不会被撤回。"
+        case .partial:
+            return "文稿目录仅完成部分同步，请检查常用片段文件或尚未到达的图片。"
         case .pending:
             return "本机有待同步的内容，正在等待下一次同步。"
         case .syncing:
@@ -47,7 +52,7 @@ extension ClipFlowStore {
             if let iCloudLastSyncedAt {
                 return "文稿目录已同步，上次完成于 \(Self.syncFormatter.string(from: iCloudLastSyncedAt))。受保护内容，以及从敏感记录保存的片段，不会写入“文稿/ClipFlow”。"
             }
-            return "已启用文稿目录同步。若系统已开启文稿同步，普通历史和常用片段会随系统在设备间同步。从敏感记录保存的片段只留在本机。"
+            return "已启用文稿目录同步。若系统已开启文稿同步，普通历史和常用片段会随系统在设备间同步。富文本格式、原生表格数据、文件引用和受保护片段仅留本机。"
         case .unavailable:
             return cloudSyncCoordinator.resolveAvailabilityDescription() ?? "当前无法访问“文稿/ClipFlow”。"
         case .failed(let message):
@@ -56,7 +61,7 @@ extension ClipFlowStore {
     }
 
     func isEligibleForICloudSync(_ item: ClipboardItem) -> Bool {
-        !item.isSensitive
+        SensitivePayloadStore.canMirror(item)
     }
 
     func rememberCloudDeletion(for removedItems: [ClipboardItem]) {
@@ -124,6 +129,7 @@ extension ClipFlowStore {
         let snapshot = items
         let tombstones = localSyncTombstones
         let revision = itemsRevision
+        let snippetReadable = snippetLoadError == nil
         let snippetSnapshot = syncableSnippets
         let snippetTombstoneSnapshot = snippetTombstones
         let snippetRevision = snippetsRevision
@@ -142,7 +148,7 @@ extension ClipFlowStore {
             }
             // A snippet-file problem must not turn off history sync.
             let snippetResult: Result<ClipFlowSnippetSyncResult, Error>?
-            if case .success = result {
+            if case .success = result, snippetReadable, !Task.isCancelled {
                 do {
                     snippetResult = .success(try await worker.synchronizeSnippets(
                         using: coordinator, localSnippets: snippetSnapshot, tombstones: snippetTombstoneSnapshot
@@ -161,6 +167,8 @@ extension ClipFlowStore {
                 || self.cloudSyncGeneration != generation
             self.syncRequestedWhileRunning = false
             guard self.iCloudSyncEnabled else {
+                self.iCloudSyncPhase = .disabled
+                self.lastCaptureStatus = "已关闭文稿目录同步"
                 self.cleanupOrphanedImageFiles()
                 return
             }
@@ -181,7 +189,7 @@ extension ClipFlowStore {
                     // sync cannot resurrect what this limit just removed.
                     self.trimItemsToLimit()
                 }
-                var snippetsFailed = false
+                var snippetsFailed = !snippetReadable
                 if !snippetsChanged, let snippetResult {
                     switch snippetResult {
                     case .success(let synced):
@@ -193,14 +201,14 @@ extension ClipFlowStore {
                 // A background download may have recreated an asset deleted
                 // during this run, even when its stale snapshot is discarded.
                 self.cleanupOrphanedImageFiles()
-                self.iCloudLastSyncedAt = Date()
-                self.defaults.set(self.iCloudLastSyncedAt, forKey: Keys.iCloudLastSyncedAt)
-                self.iCloudSyncPhase = .active
-                if announceSuccess {
-                    self.lastCaptureStatus = "已开启文稿目录同步"
-                }
-                if snippetsFailed {
-                    self.lastCaptureStatus = "常用片段暂时未能写入文稿目录"
+                if snippetsFailed || result.cloudItems.count != result.localItems.count {
+                    self.iCloudSyncPhase = .partial
+                    self.lastCaptureStatus = self.iCloudSyncDetail
+                } else if !needsFollowUp {
+                    self.iCloudLastSyncedAt = Date()
+                    self.defaults.set(self.iCloudLastSyncedAt, forKey: Keys.iCloudLastSyncedAt)
+                    self.iCloudSyncPhase = .active
+                    if announceSuccess { self.lastCaptureStatus = "已开启文稿目录同步" }
                 }
                 if needsFollowUp { self.scheduleICloudSync() }
             case .failure(let error):

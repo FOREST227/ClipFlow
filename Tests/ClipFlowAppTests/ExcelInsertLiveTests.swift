@@ -6,8 +6,10 @@ import XCTest
 @MainActor
 final class ExcelInsertLiveTests: XCTestCase {
     func testBothInsertsKeepTextDatesNumbersAndMixedFormats() throws {
-        guard ProcessInfo.processInfo.environment["CLIPFLOW_LIVE_EXCEL"] == "1" else { return }
-        let grid = try loadReportGrid()
+        guard ProcessInfo.processInfo.environment["CLIPFLOW_LIVE_EXCEL"] == "1" else {
+            throw XCTSkip("Set CLIPFLOW_LIVE_EXCEL=1 only for an authorized live Excel run.")
+        }
+        let grid = Self.syntheticGrid()
         XCTAssertEqual(grid.count, 23)
         XCTAssertTrue(grid.allSatisfy { $0.count == 6 })
 
@@ -280,16 +282,22 @@ final class ExcelInsertLiveTests: XCTestCase {
         """
     }
 
-    private func loadReportGrid() throws -> [[String]] {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/ClipFlow/history.json")
-        let data = try Data(contentsOf: url)
-        let items = try JSONDecoder().decode([HistoryProbe].self, from: data)
-        let item = try XCTUnwrap(items.first { $0.id == "085799FC-763D-4EC0-822B-5CC9C3C5EADD" })
-        let rows = item.fullText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { $0.split(separator: "\t", omittingEmptySubsequences: false).map(String.init) }
-        return rows
+    // Independent of any user's history. Keep the same dimensions and edge values.
+    static func syntheticGrid() -> [[String]] {
+        (1...23).map { day in
+            let decimal = day == 1 ? "5026.70505" : (day == 5 ? "0.14472" : "\(day).01230")
+            return [String(format: "2025-11-%02d", day), "09:30", "000\(day)", "样本\(day)", "-0.25", decimal]
+        }
+    }
+
+    func testSyntheticGridIsSelfContained() throws {
+        let grid = Self.syntheticGrid()
+        XCTAssertEqual(grid.count, 23)
+        XCTAssertTrue(grid.allSatisfy { $0.count == 6 })
+        let flat = grid.map { $0.joined(separator: "\t") }.joined(separator: "\n")
+        XCTAssertEqual(SpreadsheetInsertRange.parse(flat), grid)
+        XCTAssertEqual(grid[0][5], "5026.70505")
+        XCTAssertEqual(grid[4][5], "0.14472")
     }
 
     private func fixture() throws -> (URL, UserDefaults, MemorySensitivePayloadRepository) {
@@ -325,9 +333,4 @@ final class ExcelInsertLiveTests: XCTestCase {
         }
         return result
     }
-}
-
-private struct HistoryProbe: Decodable {
-    var id: String
-    var fullText: String
 }

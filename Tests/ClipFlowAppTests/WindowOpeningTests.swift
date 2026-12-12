@@ -13,7 +13,7 @@ final class WindowOpeningTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
         let store = ClipFlowStore(storageDirectory: directory, defaults: defaults)
         store.libraryViewMode = .list
-        let controller = QuickPastePanelController(store: store, onPaste: { _ in }, onOpenLibrary: {})
+        let controller = QuickPastePanelController(store: store, pasteService: PasteService(store: store), onOpenLibrary: {})
         controller.show(anchorAt: NSPoint(x: 400, y: 400), preferredTarget: nil)
         defer { controller.hide() }
         let panel = try XCTUnwrap(NSApp.windows.compactMap { $0 as? QuickPastePanel }.first { $0.isVisible })

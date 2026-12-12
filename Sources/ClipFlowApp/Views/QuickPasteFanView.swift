@@ -415,6 +415,7 @@ struct QuickPasteFanDeckView: View {
                             focusDist: focusDist,
                             focusEmphasis: focusEmphasis,
                             isInteractiveFocus: isInteractiveFocus,
+                            isKeyboardTarget: selection.itemID == entry.item.id,
                             isQueued: pasteStack.contains(entry.item.id),
                             isRevealed: store.isRevealed(entry.item),
                             previewText: cardPreviewText(for: entry.item),
@@ -539,10 +540,10 @@ struct QuickPasteFanDeckView: View {
         }
         .onAppear {
             scrollModel.jump(to: selectionIndex)
-            store.prewarmQuickPasteAssets(around: selectionIndex, limit: 24)
+            store.prewarmQuickPasteAssets(around: selectionIndex, limit: 10, in: items)
         }
         .onChangeBackward(of: activeCenterIndex) {
-            store.prewarmQuickPasteAssets(around: activeCenterIndex, limit: 16)
+            store.prewarmQuickPasteAssets(around: activeCenterIndex, limit: 12, in: items)
         }
         .onChangeBackward(of: isBlocked) {
             if isBlocked, scrollModel.isInteracting {
@@ -893,6 +894,7 @@ private struct FloatingCarouselCard: View {
     let focusDist: CGFloat
     let focusEmphasis: Double
     let isInteractiveFocus: Bool
+    let isKeyboardTarget: Bool
     let isQueued: Bool
     let isRevealed: Bool
     let previewText: String
@@ -995,7 +997,9 @@ private struct FloatingCarouselCard: View {
                     Button(action: onPaste) {
                         HStack(spacing: 2) {
                             Text("粘贴")
-                            Text("↩").font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
+                            if isKeyboardTarget {
+                                Text("↩").font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
+                            }
                         }
                         .font(.system(size: ClipFlowType.mono, weight: .semibold))
                         .foregroundStyle(.white)

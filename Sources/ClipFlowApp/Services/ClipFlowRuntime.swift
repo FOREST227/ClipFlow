@@ -10,8 +10,7 @@ final class ClipFlowRuntime: NSObject {
     private let pasteService: PasteService
     private lazy var hudController = QuickPastePanelController(
         store: store,
-        onPaste: { [weak self] item in self?.paste(item) },
-        onPastePlain: { [weak self] item in self?.pastePlainText(item) },
+        pasteService: pasteService,
         onOpenLibrary: { [weak self] in self?.openLibrary() }
     )
     private lazy var hotKeyController = HotKeyController { [weak self] in
@@ -35,6 +34,7 @@ final class ClipFlowRuntime: NSObject {
         started = true
 
         store.start()
+        lastExternalApp = currentExternalTarget
         observeFrontmostApp()
         clipboardMonitor.start()
         store.registerShortcut = { [weak self] shortcut in
@@ -47,12 +47,17 @@ final class ClipFlowRuntime: NSObject {
         store.lastCaptureStatus = store.capturePaused ? "已暂停剪贴监听" : "正在监听系统剪贴板"
     }
 
+    private var currentExternalTarget: NSRunningApplication? {
+        if let app = NSWorkspace.shared.frontmostApplication, app != .current { return app }
+        return lastExternalApp
+    }
+
     func toggleHUD() {
-        hudController.toggle(anchorAt: NSEvent.mouseLocation, preferredTarget: lastExternalApp)
+        hudController.toggle(anchorAt: NSEvent.mouseLocation, preferredTarget: currentExternalTarget)
     }
 
     func showHUD() {
-        hudController.show(anchorAt: NSEvent.mouseLocation, preferredTarget: lastExternalApp)
+        hudController.show(anchorAt: NSEvent.mouseLocation, preferredTarget: currentExternalTarget)
     }
 
     func hideHUD() {
@@ -60,28 +65,33 @@ final class ClipFlowRuntime: NSObject {
     }
 
     func paste(_ item: ClipboardItem) {
+        let target = currentExternalTarget
         hudController.hide()
-        pasteService.paste(item, preferredTarget: lastExternalApp)
+        pasteService.paste(item, preferredTarget: target)
     }
 
     func pasteNextFromStack() {
-        guard let next = store.pasteStack.popNext(from: store.items) else { return }
-        paste(next)
+        let target = currentExternalTarget
+        hudController.hide()
+        pasteService.pasteNext(preferredTarget: target)
     }
 
     func pastePlainText(_ item: ClipboardItem) {
+        let target = currentExternalTarget
         hudController.hide()
-        pasteService.paste(item, preferredTarget: lastExternalApp, plainText: true)
+        pasteService.paste(item, preferredTarget: target, plainText: true)
     }
 
     func pasteSnippet(_ snippet: SavedSnippet) {
+        let target = currentExternalTarget
         hudController.hide()
-        pasteService.pastePlainText(snippet.body, preferredTarget: lastExternalApp, announcingPlain: false)
+        pasteService.pastePlainText(snippet.body, preferredTarget: target, announcingPlain: false, snippet: snippet)
     }
 
     func pasteSnippetPlain(_ snippet: SavedSnippet) {
+        let target = currentExternalTarget
         hudController.hide()
-        pasteService.pastePlainText(snippet.body, preferredTarget: lastExternalApp, announcingPlain: true)
+        pasteService.pastePlainText(snippet.body, preferredTarget: target, announcingPlain: true, snippet: snippet)
     }
 
     @discardableResult

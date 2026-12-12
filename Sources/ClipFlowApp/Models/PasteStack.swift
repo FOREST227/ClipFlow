@@ -30,7 +30,35 @@ enum QuickPastePresentationMode: String, Codable, CaseIterable, Sendable {
 @MainActor
 final class PasteStackState: ObservableObject {
     @Published var autoCollectEnabled = false
-    @Published private(set) var queuedIDs: [UUID] = []
+    @Published private(set) var queuedIDs: [UUID] = [] {
+        didSet {
+            if oldValue.first != queuedIDs.first {
+                headRevision += 1
+                manualHead = nil
+            }
+        }
+    }
+    private(set) var headRevision = 0
+    @Published private(set) var manualHead: UUID?
+    @Published private(set) var lastAdvanced: UUID?
+
+    func markManual(_ id: UUID) {
+        guard queuedIDs.first == id else { return }
+        manualHead = id
+    }
+
+    func advance(_ id: UUID) {
+        guard queuedIDs.first == id else { return }
+        queuedIDs.removeFirst()
+        lastAdvanced = id
+    }
+
+    func undoAdvance() {
+        guard let id = lastAdvanced, queuedIDs.count < maxCapacity, !contains(id) else { return }
+        queuedIDs.insert(id, at: 0)
+        lastAdvanced = nil
+    }
+
     let maxCapacity = 12
 
     func contains(_ id: UUID) -> Bool {
@@ -39,6 +67,7 @@ final class PasteStackState: ObservableObject {
 
     func enqueue(_ id: UUID) {
         guard !queuedIDs.contains(id) else { return }
+        if lastAdvanced == id { lastAdvanced = nil }
         if queuedIDs.count >= maxCapacity {
             queuedIDs.removeFirst()
         }
@@ -58,11 +87,13 @@ final class PasteStackState: ObservableObject {
     }
 
     func clear() {
+        lastAdvanced = nil
         guard !queuedIDs.isEmpty else { return }
         queuedIDs.removeAll()
     }
 
     func prune(validIDs: Set<UUID>) {
+        if let id = lastAdvanced, !validIDs.contains(id) { lastAdvanced = nil }
         let filtered = queuedIDs.filter { validIDs.contains($0) }
         if filtered != queuedIDs {
             queuedIDs = filtered
@@ -72,17 +103,5 @@ final class PasteStackState: ObservableObject {
     func queuedItems(from items: [ClipboardItem]) -> [ClipboardItem] {
         let byID = Dictionary(uniqueKeysWithValues: items.filter { !$0.isExpired() }.map { ($0.id, $0) })
         return queuedIDs.compactMap { byID[$0] }
-    }
-
-    @discardableResult
-    func popNext(from items: [ClipboardItem]) -> ClipboardItem? {
-        let byID = Dictionary(uniqueKeysWithValues: items.filter { !$0.isExpired() }.map { ($0.id, $0) })
-        while !queuedIDs.isEmpty {
-            let nextID = queuedIDs.removeFirst()
-            if let item = byID[nextID] {
-                return item
-            }
-        }
-        return nil
     }
 }

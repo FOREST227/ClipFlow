@@ -27,8 +27,8 @@ TAG_NAME="${RAW_VERSION#refs/tags/}"
 BUNDLE_VERSION="${TAG_NAME#v}"
 BUILD_NUMBER="${CLIPFLOW_BUILD_NUMBER:-37}"
 
-if [[ -z "$TAG_NAME" ]]; then
-  echo "Missing release version or tag name." >&2
+if [[ ! "$TAG_NAME" =~ '^v[0-9]+[.][0-9]+[.][0-9]+$' ]]; then
+  echo "Expected a vX.Y.Z version tag." >&2
   exit 1
 fi
 

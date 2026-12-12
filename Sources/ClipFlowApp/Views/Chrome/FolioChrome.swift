@@ -857,10 +857,7 @@ struct PasteStackTrayView: View {
 
                     // Tonal-accent secondary prominence so the screen keeps strictly ONE filled primary button ("粘贴 ↩").
                     Button(action: onPasteNext) {
-                        HStack(spacing: 4) {
-                            Text("粘贴下一条")
-                            Text("↩").font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
-                        }
+                        Text("粘贴下一条")
                     }
                     .buttonStyle(FolioButtonStyle(
                         prominence: .tonalAccent,
@@ -868,7 +865,7 @@ struct PasteStackTrayView: View {
                         horizontalPadding: 10,
                         cornerRadius: 7
                     ))
-                    .help("粘贴第 1 条并自动切到下一条")
+                    .help("发出粘贴请求后移出队首；失败时保留")
                 }
             }
             .padding(.horizontal, 12)

@@ -137,6 +137,18 @@ enum ClipboardClassifier {
         }
     }
 
+    // The store purges expired rows before matching. A weaker source signal on
+    // a later copy must not declassify a live row or renew its five-minute clock.
+    private static func protection(
+        for existing: ClipboardItem?, detected: PrivacyLevel, now: Date
+    ) -> (privacy: PrivacyLevel, createdAt: Date) {
+        guard let existing, existing.isSensitive || existing.secretPayloadRef != nil else {
+            return (detected, now)
+        }
+        let vault = existing.privacy == .vault || existing.kind == .secret || detected == .vault
+        return (vault ? .vault : .masked, existing.protectionStartedAt)
+    }
+
     static func makeItem(
         text: String,
         sourceApp: String,
@@ -147,17 +159,17 @@ enum ClipboardClassifier {
         richContent: ClipboardRepresentations.Snapshot = .empty
     ) -> ClipboardItem {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let kind = kind(for: normalized, sourceBundleID: sourceBundleID, recentSourceBundleIDs: recentSourceBundleIDs)
-        let privacy = privacy(
+        let kind: ClipboardKind = existingItem?.kind == .secret ? .secret
+            : Self.kind(for: normalized, sourceBundleID: sourceBundleID, recentSourceBundleIDs: recentSourceBundleIDs)
+        let detected = Self.privacy(
             for: normalized,
             kind: kind,
             sourceBundleID: sourceBundleID,
             autoProtectSecrets: autoProtectSecrets,
             recentSourceBundleIDs: recentSourceBundleIDs
         )
-        let localOnly = privacy != .standard
-        let autoExpire = privacy != .standard
         let capturedAt = Date()
+        let (privacy, createdAt) = protection(for: existingItem, detected: detected, now: capturedAt)
         let title = kind.label
         let snippet = makeSnippet(for: normalized)
         var labels = labels(for: normalized, kind: kind, sourceApp: sourceApp, privacy: privacy)
@@ -173,22 +185,22 @@ enum ClipboardClassifier {
             fullText: text,
             sourceApp: sourceApp,
             sourceBundleID: sourceBundleID,
-            createdAt: capturedAt,
+            createdAt: createdAt,
             kind: kind,
             privacy: privacy,
             labels: labels,
             pinned: existingItem?.pinned ?? false,
-            localOnly: localOnly,
-            autoExpire: autoExpire,
+            localOnly: privacy != .standard,
+            autoExpire: privacy != .standard,
             pasteTargets: pasteTargets,
-            expiresAt: autoExpire ? capturedAt.addingTimeInterval(300) : nil,
+            expiresAt: privacy != .standard ? createdAt.addingTimeInterval(300) : nil,
             imageFilename: nil,
             imageWidth: nil,
             imageHeight: nil,
             imageSignature: nil,
             capturedAt: capturedAt,
             pinnedAt: existingItem?.pinnedAt,
-            secretPayloadRef: nil,
+            secretPayloadRef: existingItem?.secretPayloadRef,
             rtfData: richContent.rtfData.flatMap { $0.isEmpty ? nil : $0 },
             htmlData: richContent.htmlData.flatMap { $0.isEmpty ? nil : $0 },
             fileURLs: richContent.fileURLs.isEmpty ? nil : richContent.fileURLs,
@@ -204,8 +216,10 @@ enum ClipboardClassifier {
         sourceBundleID: String?,
         existingItem: ClipboardItem?
     ) -> ClipboardItem {
-        let privacy = imagePrivacy(sourceBundleID: sourceBundleID)
         let capturedAt = Date()
+        let (privacy, createdAt) = protection(
+            for: existingItem, detected: imagePrivacy(sourceBundleID: sourceBundleID), now: capturedAt
+        )
 
         return ClipboardItem(
             id: existingItem?.id ?? UUID(),
@@ -214,7 +228,7 @@ enum ClipboardClassifier {
             fullText: "",
             sourceApp: sourceApp,
             sourceBundleID: sourceBundleID,
-            createdAt: capturedAt,
+            createdAt: createdAt,
             kind: .image,
             privacy: privacy,
             labels: imageLabels(for: imageSize, sourceApp: sourceApp, privacy: privacy),
@@ -222,7 +236,7 @@ enum ClipboardClassifier {
             localOnly: privacy != .standard,
             autoExpire: privacy != .standard,
             pasteTargets: pasteTargets(for: .image),
-            expiresAt: privacy != .standard ? capturedAt.addingTimeInterval(300) : nil,
+            expiresAt: privacy != .standard ? createdAt.addingTimeInterval(300) : nil,
             imageFilename: imageFilename,
             imageWidth: imageSize.width,
             imageHeight: imageSize.height,

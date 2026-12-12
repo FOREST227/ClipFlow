@@ -6,6 +6,7 @@ import SwiftUI
 // MARK: - Pre-Rendered Native Rich Document Models (Zero-WebView 120Hz Rendering)
 
 struct PreRenderedCode: Sendable {
+    let isPartial: Bool
     let light: AttributedString
     let dark: AttributedString
     let highlightedHTML: String
@@ -51,7 +52,8 @@ private final class DetailTextJSEngine: @unchecked Sendable {
     func preRender(text: String, isCode: Bool, isMarkdown: Bool, language: String) -> PreRenderedCode {
         queue.sync {
             ensureLoaded()
-            let sample = text.count > 16_000 ? String(text.prefix(16_000)) : text
+            let isPartial = text.count > 16_000
+            let sample = isPartial ? String(text.prefix(16_000)) : text
             let resolvedLang: String
             if language == "自动识别" {
                 if isMarkdown && !isCode {
@@ -81,6 +83,7 @@ private final class DetailTextJSEngine: @unchecked Sendable {
             }
 
             return PreRenderedCode(
+                isPartial: isPartial,
                 light: lightAttr,
                 dark: darkAttr,
                 highlightedHTML: hlHTML,
@@ -159,7 +162,7 @@ private final class DetailTextJSEngine: @unchecked Sendable {
     }
 }
 
-// MARK: - Main-Actor O(1) Cache & Capture/Startup Pre-Warmer
+// MARK: - Bounded preview cache and background rendering
 
 /// Pre-renders Code, Markdown, and Tables into native `AttributedString` + structured blocks
 /// at capture time and app startup, so scrolling & time-dial jumps render styled cards at 0ms.
@@ -173,21 +176,71 @@ final class DetailTextPrewarmer {
         let language: String
     }
 
-    private var cache: [CacheKey: PreRenderedCode] = [:]
+    private struct Entry {
+        let preview: PreRenderedCode
+        let cost: Int
+        var tick: UInt64
+    }
+    private var cache: [CacheKey: Entry] = [:]
     private var inFlight: Set<CacheKey> = []
-    private let maxEntries = 120
+    private let maxEntries: Int
+    private let maxBytes: Int
+    private var tick: UInt64 = 0
+    private var cost = 0
+    private var pressure: DispatchSourceMemoryPressure?
 
-    private init() {}
+    init(maxEntries: Int = 120, maxBytes: Int = 12 * 1024 * 1024) {
+        self.maxEntries = maxEntries
+        self.maxBytes = maxBytes
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            Task { @MainActor in self?.discardAll() }
+        }
+        source.resume()
+        pressure = source
+    }
 
-    func cached(for item: ClipboardItem, text: String, language: String = "自动识别") -> PreRenderedCode? {
+    func discardAll() {
+        cache.removeAll()
+        cost = 0
+    }
+
+    func retainVisibleIDs(_ ids: Set<UUID>) {
+        for key in cache.keys where !ids.contains(key.itemID) {
+            cost -= cache.removeValue(forKey: key)?.cost ?? 0
+        }
+    }
+
+    private func insert(_ preview: PreRenderedCode, for key: CacheKey) {
+        // Estimated cost, not a measurement of resident memory.
+        let bytes = preview.highlightedHTML.utf8.count * 4 + (preview.renderedMarkdownHTML?.utf8.count ?? 0)
+        guard maxEntries > 0, bytes <= maxBytes else { return }
+        cost -= cache.removeValue(forKey: key)?.cost ?? 0
+        while cache.count >= maxEntries || cost + bytes > maxBytes {
+            guard let oldest = cache.min(by: { $0.value.tick < $1.value.tick }) else { break }
+            cost -= oldest.value.cost
+            cache.removeValue(forKey: oldest.key)
+        }
+        tick &+= 1
+        cache[key] = Entry(preview: preview, cost: bytes, tick: tick)
+        cost += bytes
+    }
+
+    func cached(for item: ClipboardItem, text: String, language: String = "自动识别",
+                allowPartial: Bool = false) -> PreRenderedCode? {
         let key = CacheKey(itemID: item.id, textHash: text.hashValue, language: language)
-        return cache[key]
+        guard !item.isSensitive, !item.isExpired(), let entry = cache[key],
+              allowPartial || !entry.preview.isPartial else { return nil }
+        tick &+= 1
+        cache[key]?.tick = tick
+        return entry.preview
     }
 
     func prewarm(items: [ClipboardItem], store: ClipFlowStore, priority: TaskPriority = .utility) {
         var jobs: [(key: CacheKey, text: String, isCode: Bool, isMarkdown: Bool)] = []
         for item in items where !item.isImage && !item.isExpired() {
-            if item.isSensitive && !store.isRevealed(item) { continue }
+            if inFlight.count >= 24 { break }
+            if item.isSensitive { continue }
             let text = store.displayFullText(for: item)
             guard !text.isEmpty else { continue }
             let isCode = item.kind == .code
@@ -201,7 +254,7 @@ final class DetailTextPrewarmer {
         }
         guard !jobs.isEmpty else { return }
 
-        Task.detached(priority: priority) { [weak self] in
+        Task.detached(priority: priority) { [weak self, weak store, jobs] in
             for job in jobs {
                 let rendered = DetailTextJSEngine.shared.preRender(
                     text: job.text,
@@ -209,13 +262,12 @@ final class DetailTextPrewarmer {
                     isMarkdown: job.isMarkdown,
                     language: job.key.language
                 )
-                await MainActor.run { [weak self] in
+                await MainActor.run { [weak self, weak store] in
                     guard let self else { return }
                     self.inFlight.remove(job.key)
-                    if self.cache.count >= self.maxEntries {
-                        self.cache.removeAll(keepingCapacity: true)
-                    }
-                    self.cache[job.key] = rendered
+                    guard let current = store?.item(withID: job.key.itemID),
+                          !current.isSensitive, current.fullText == job.text else { return }
+                    self.insert(rendered, for: job.key)
                 }
             }
         }
@@ -224,14 +276,14 @@ final class DetailTextPrewarmer {
     /// Synchronous helper for tests or immediate single-item pre-rendering when a language override is chosen.
     func renderNow(for item: ClipboardItem, text: String, isMarkdown: Bool, language: String = "自动识别") -> PreRenderedCode {
         let key = CacheKey(itemID: item.id, textHash: text.hashValue, language: language)
-        if let existing = cache[key] { return existing }
+        if let existing = cached(for: item, text: text, language: language, allowPartial: true) { return existing }
         let rendered = DetailTextJSEngine.shared.preRender(
             text: text,
             isCode: item.kind == .code,
             isMarkdown: isMarkdown,
             language: language
         )
-        cache[key] = rendered
+        if !item.isSensitive && !item.isExpired() { insert(rendered, for: key) }
         return rendered
     }
 }

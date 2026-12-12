@@ -4,18 +4,14 @@ import SwiftUI
 @MainActor
 final class QuickPastePanelController: NSObject, NSWindowDelegate {
     private let store: ClipFlowStore
-    private let onPaste: (ClipboardItem) -> Void
-    private let onPastePlain: (ClipboardItem) -> Void
+    private let pasteService: PasteService
     private let onOpenLibrary: () -> Void
     private var panel: QuickPastePanel?
     private var inspector: InspectorPresentation?
 
-    init(store: ClipFlowStore, onPaste: @escaping (ClipboardItem) -> Void,
-         onPastePlain: @escaping (ClipboardItem) -> Void = { _ in },
-         onOpenLibrary: @escaping () -> Void) {
+    init(store: ClipFlowStore, pasteService: PasteService, onOpenLibrary: @escaping () -> Void) {
         self.store = store
-        self.onPaste = onPaste
-        self.onPastePlain = onPastePlain
+        self.pasteService = pasteService
         self.onOpenLibrary = onOpenLibrary
     }
 
@@ -29,7 +25,6 @@ final class QuickPastePanelController: NSObject, NSWindowDelegate {
 
     func show(anchorAt mouseLocation: CGPoint, preferredTarget: NSRunningApplication?) {
         inspector?.reset()
-        store.prewarmQuickPasteAssets(limit: 24)
         let panel = makePanel(floatingCarousel: true)
         let inspector = InspectorPresentation(driver: AppKitInspectorAnimationDriver())
         self.inspector = inspector
@@ -43,17 +38,20 @@ final class QuickPastePanelController: NSObject, NSWindowDelegate {
             rootView: QuickPastePanelView(
                 store: store,
                 preferredTargetName: preferredTarget?.localizedName,
-                onPaste: onPaste,
-                onPastePlain: onPastePlain,
+                onPaste: { [pasteService] in pasteService.paste($0, preferredTarget: preferredTarget) },
+                onPastePlain: { [pasteService] in
+                    pasteService.paste($0, preferredTarget: preferredTarget, plainText: true)
+                },
+                onPasteNext: { [pasteService] in pasteService.pasteNext(preferredTarget: preferredTarget) },
                 onOpenLibrary: onOpenLibrary,
                 onClose: { [weak self] in
                     self?.hide()
                 },
-                onPasteSnippet: { snippet in
-                    ClipFlowRuntime.shared.pasteSnippet(snippet)
+                onPasteSnippet: { [pasteService] in
+                    pasteService.pastePlainText($0.body, preferredTarget: preferredTarget, snippet: $0)
                 },
-                onPasteSnippetPlain: { snippet in
-                    ClipFlowRuntime.shared.pasteSnippetPlain(snippet)
+                onPasteSnippetPlain: { [pasteService] in
+                    pasteService.pastePlainText($0.body, preferredTarget: preferredTarget, announcingPlain: true, snippet: $0)
                 },
                 inspector: inspector,
                 initialMode: .fan
@@ -65,7 +63,7 @@ final class QuickPastePanelController: NSObject, NSWindowDelegate {
         let animateEntrance = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if animateEntrance { panel.alphaValue = 0 }
         // Activate like the history window so SwiftUI receives full trackpad gestures.
-        // Runtime retains lastExternalApp separately for the eventual paste.
+        // Paste callbacks retain the original target across the close animation.
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         if animateEntrance {

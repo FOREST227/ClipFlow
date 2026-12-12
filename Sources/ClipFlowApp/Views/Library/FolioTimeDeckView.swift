@@ -280,7 +280,7 @@ struct FolioTimeDeckView: View {
         )
         .onAppear {
             scrollModel.jump(to: selectedIndex)
-            store.prewarmQuickPasteAssets(around: selectedIndex, limit: 80, in: items)
+            store.prewarmQuickPasteAssets(around: selectedIndex, limit: 16, in: items)
         }
         .onChangeBackward(of: scrollModel.isInteracting) {
             if !scrollModel.isInteracting {
@@ -1005,7 +1005,7 @@ struct FolioTimeDeckView: View {
         let wellColor = unifiedContentWellColor
         let displayText = item.isImage ? "" : store.displayFullText(for: item)
         let preRendered: PreRenderedCode? = (!item.isImage && (!item.isSensitive || store.isRevealed(item)))
-            ? DetailTextPrewarmer.shared.cached(for: item, text: displayText, language: codeLanguage)
+            ? DetailTextPrewarmer.shared.cached(for: item, text: displayText, language: codeLanguage, allowPartial: isFastPreview)
             : nil
 
         if isFastPreview {
@@ -1644,6 +1644,17 @@ struct FolioTimeDialView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("时间刻度拨尺")
         .accessibilityValue("第 \(selectedIndex + 1) 张，共 \(items.count) 张")
+        .accessibilityAdjustableAction { direction in
+            guard items.count > 1 else { return }
+            let step: Int
+            switch direction {
+            case .increment: step = 1
+            case .decrement: step = -1
+            @unknown default: return
+            }
+            let index = min(items.count - 1, max(0, selectedIndex + step))
+            onClickRatio(CGFloat(index) / CGFloat(items.count - 1))
+        }
     }
 
     private func updateScrollBadgeVisibility(scrolling: Bool) {

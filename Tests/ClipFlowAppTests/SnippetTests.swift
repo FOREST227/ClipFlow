@@ -47,6 +47,55 @@ final class SnippetStoreTests: XCTestCase {
         XCTAssertNotNil(reloaded.snippetTombstones[created.id])
     }
 
+    private func editAndTerminateBeforeDebounce(_ store: ClipFlowStore) throws {
+        // Keep the staged data, but prevent either delayed writer from winning the race with quit.
+        store.persistenceQueue.suspend()
+        do {
+            defer { store.persistenceQueue.resume() }
+            store.ingestCopiedText("last copy", sourceApp: "Editor", sourceBundleID: nil)
+            store.pendingPersistWorkItem?.cancel()
+            _ = try XCTUnwrap(store.createSnippet(title: "Note", body: "last snippet", category: nil))
+            store.pendingSnippetPersist?.cancel()
+        }
+        ClipFlowAppDelegate(store: store).applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+    }
+
+    func testTerminationFlushesSnippetsWhenHistoryIsCorrupt() throws {
+        let (directory, defaults, payloads) = try fixture()
+        let history = directory.appendingPathComponent("history.json")
+        let original = Data("{broken history".utf8)
+        try original.write(to: history)
+        try Data("[]".utf8).write(to: directory.appendingPathComponent("snippets.json"))
+        let store = ClipFlowStore(storageDirectory: directory, defaults: defaults, payloadRepository: payloads)
+        XCTAssertNotNil(store.historyLoadError)
+        XCTAssertNil(store.snippetLoadError)
+
+        try editAndTerminateBeforeDebounce(store)
+
+        XCTAssertEqual(try Data(contentsOf: history), original)
+        let reopened = ClipFlowStore(storageDirectory: directory, defaults: defaults, payloadRepository: payloads)
+        XCTAssertEqual(reopened.snippets.map(\.body), ["last snippet"])
+        XCTAssertTrue(reopened.items.isEmpty)
+    }
+
+    func testTerminationFlushesHistoryWhenSnippetsAreCorrupt() throws {
+        let (directory, defaults, payloads) = try fixture()
+        let snippets = directory.appendingPathComponent("snippets.json")
+        let original = Data("{broken snippets".utf8)
+        try original.write(to: snippets)
+        try Data("[]".utf8).write(to: directory.appendingPathComponent("history.json"))
+        let store = ClipFlowStore(storageDirectory: directory, defaults: defaults, payloadRepository: payloads)
+        XCTAssertNil(store.historyLoadError)
+        XCTAssertNotNil(store.snippetLoadError)
+
+        try editAndTerminateBeforeDebounce(store)
+
+        XCTAssertEqual(try Data(contentsOf: snippets), original)
+        let reopened = ClipFlowStore(storageDirectory: directory, defaults: defaults, payloadRepository: payloads)
+        XCTAssertEqual(reopened.items.map(\.fullText), ["last copy"])
+        XCTAssertTrue(reopened.snippets.isEmpty)
+    }
+
     func testSnippetsSurviveHistoryTrimmingAndExpiry() throws {
         let store = try makeStore()
         let signature = try XCTUnwrap(store.createSnippet(title: "签名", body: "淇铖\nClipFlow", category: "签名"))
@@ -164,12 +213,12 @@ final class SnippetStoreTests: XCTestCase {
         service.pastePlainText(snippet.body, preferredTarget: nil)
         XCTAssertEqual(pasteboard.string(forType: .string), "淇铖\nClipFlow")
         XCTAssertTrue(PlainTextPaste.containsOnlyPlainString(pasteboard))
-        XCTAssertTrue(store.lastCaptureStatus.hasPrefix("已粘贴到 "))
+        XCTAssertTrue(store.lastCaptureStatus.hasSuffix("发送粘贴请求"))
         XCTAssertEqual(commits, 1)
         service.pastePlainText(snippet.body, preferredTarget: nil, announcingPlain: true)
         XCTAssertEqual(pasteboard.string(forType: .string), "淇铖\nClipFlow")
         XCTAssertTrue(PlainTextPaste.containsOnlyPlainString(pasteboard))
-        XCTAssertTrue(store.lastCaptureStatus.hasPrefix("已粘贴纯文本"))
+        XCTAssertTrue(store.lastCaptureStatus.hasSuffix("发送纯文本粘贴请求"))
         XCTAssertEqual(commits, 2)
         XCTAssertTrue(service.copyPlainText("  另一段  "))
         XCTAssertEqual(pasteboard.string(forType: .string), "  另一段  ")

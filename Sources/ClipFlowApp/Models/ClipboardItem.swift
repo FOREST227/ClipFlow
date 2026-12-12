@@ -109,6 +109,10 @@ struct ClipboardItem: Identifiable, Hashable, Codable, Sendable {
         capturedAt ?? createdAt
     }
 
+    // Recopying a protected row refreshes its sort timestamp, not its lifetime.
+    // On older rows a pin could move createdAt later than the actual capture.
+    var protectionStartedAt: Date { min(createdAt, captureTimestamp) }
+
     var timeLabel: String {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
@@ -126,10 +130,9 @@ struct ClipboardItem: Identifiable, Hashable, Codable, Sendable {
         // Expiry can fall back to createdAt, but that value must not be stored as
         // capturedAt. Pinning used to rewrite createdAt, and copying it here made
         // a legacy pin look like a capture newer than a deletion.
-        let captured = capturedAt ?? createdAt
         item.localOnly = localOnly || sensitive
         item.autoExpire = sensitive && enabled
-        item.expiresAt = item.autoExpire ? captured.addingTimeInterval(300) : nil
+        item.expiresAt = item.autoExpire ? protectionStartedAt.addingTimeInterval(300) : nil
         return item
     }
 

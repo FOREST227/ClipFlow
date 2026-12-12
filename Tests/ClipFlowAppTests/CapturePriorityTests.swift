@@ -277,6 +277,34 @@ final class CapturePriorityTests: XCTestCase {
         XCTAssertFalse(store.items.contains(where: \.isImage))
     }
 
+    func testPauseThenResumeInvalidatesInFlightImage() async throws {
+        let (directory, defaults, payloads) = try fixture()
+        let store = ClipFlowStore(storageDirectory: directory, defaults: defaults, payloadRepository: payloads)
+        let board = pasteboard()
+        let monitor = ClipboardMonitor(store: store, pasteboard: board)
+        let gate = CaptureGate()
+        defer { gate.release() }
+        monitor.encodeImage = { source in
+            gate.markStarted()
+            gate.waitUntilReleased()
+            return ClipboardImageEncoder.encode(source)
+        }
+        let png = try pngData(width: 4, height: 4)
+        write(board) { XCTAssertTrue($0.setData(png, forType: .png)) }
+        monitor.poll(sourceApplication: nil)
+        let started = await gate.waitUntilStarted()
+        XCTAssertTrue(started)
+        store.capturePaused = true
+        store.capturePaused = false
+        gate.release()
+        let deadline = Date().addingTimeInterval(3)
+        while monitor.captureInFlight && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(monitor.captureInFlight)
+        monitor.poll(sourceApplication: nil)
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertEqual(gate.callCount, 1)
+    }
+
     func testUnchangedPollDoesNotPurgeUntilTheInterval() async throws {
         let (directory, defaults, payloads) = try fixture()
         let store = ClipFlowStore(storageDirectory: directory, defaults: defaults, payloadRepository: payloads)

@@ -298,6 +298,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if store.startupPermissionReport != nil { store.dismissStartupPermissionReport() }
         store.endShortcutRecording()
         hideEdgePeekPanel()
         navigation.isEdgeDocked = false
@@ -394,11 +395,8 @@ private struct MainWindowView: View {
             if let report = store.startupPermissionReport {
                 ZStack {
                     Color.black.opacity(0.18).ignoresSafeArea()
-                    StartupPermissionOverlay(report: report, palette: .resolve(for: colorScheme),
-                        onDismiss: { store.dismissStartupPermissionReport() },
-                        onRefresh: { store.rerunPermissionCheck() },
-                        onRequestAccessibility: { store.requestAccessibilityPermissionPrompt() },
-                        onOpenAccessibilitySettings: { _ = AccessibilityTrust.openSystemSettings() })
+                    StartupPermissionOverlay(store: store, report: report, palette: .resolve(for: colorScheme))
+                        .padding(.vertical, 12)
                         .padding(.horizontal, ClipFlowLayout.space24)
                 }
                 .transition(.opacity)

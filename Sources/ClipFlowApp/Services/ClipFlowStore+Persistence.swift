@@ -133,7 +133,11 @@ extension ClipFlowStore {
                 return []
             }
             let decoded = try JSONDecoder().decode([ClipboardItem].self, from: data)
-            let normalized = decoded.map { $0.applyingExpirationPolicy(enabled: sensitiveAutoExpireEnabled) }
+            let normalized = decoded.map { raw in
+                var item = raw
+                if item.needsExplicitReveal && item.privacy == .standard { item.privacy = .vault }
+                return item.applyingExpirationPolicy(enabled: sensitiveAutoExpireEnabled)
+            }
             let kept = normalized.filter { item in
                 if item.isImage, let imageURL = imageURL(for: item), !fileManager.fileExists(atPath: imageURL.path) {
                     return false
@@ -250,7 +254,8 @@ extension ClipFlowStore {
 
     private func redactedItems(_ items: [ClipboardItem]) throws -> [ClipboardItem] {
         do {
-            return try items.map {
+            // A skipped or locked vault must not save a private body or block ordinary history.
+            return try items.filter { !transientPrivateIDs.contains($0.id) }.map {
                 try SensitivePayloadStore.redactedForDisk($0, repository: payloadRepository, digests: payloadDigests)
             }
         } catch {
@@ -269,6 +274,11 @@ extension ClipFlowStore {
 
     private func report(_ error: Error) {
         if let failure = error as? HistoryPersistError {
+            if case .keychain = failure, vault != nil {
+                lastCaptureStatus = "私密内容保存失败，已保留原历史文件"
+                vaultNotice = lastCaptureStatus
+                return
+            }
             lastCaptureStatus = failure.statusMessage
         } else {
             lastCaptureStatus = "保存历史记录失败"

@@ -63,7 +63,12 @@ enum ClipboardRowMenu {
         }
         entries.append(.action(title: item.pinned ? "取消置顶" : "置顶",
             symbol: item.pinned ? "pin.slash" : "pin") { [weak store] in store?.togglePin(id) })
-        if item.privacy != .standard {
+        if store.isLegacyLocked(item) {
+            entries.append(.action(title: "导入这条旧记录", symbol: "lock.open") { [weak store] in
+                guard let store, let current = store.item(withID: id), store.isLegacyLocked(current) else { return }
+                store.requestReveal(current, importLegacy: true)
+            })
+        } else if item.privacy != .standard {
             entries.append(.action(title: store.isRevealed(item) ? "隐藏内容" : "显示内容",
                 symbol: store.isRevealed(item) ? "eye.slash" : "eye") { [weak store] in store?.toggleReveal(id) })
         }

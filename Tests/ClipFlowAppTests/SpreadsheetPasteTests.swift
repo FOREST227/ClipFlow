@@ -434,7 +434,7 @@ final class SpreadsheetPasteTests: XCTestCase {
         XCTAssertEqual(clipStore.lastCaptureStatus, "已在 Excel 中插入 2×2 个单元格（下移）并粘贴")
     }
 
-    func testSensitiveSpreadsheetTypesStayOutOfHistory() throws {
+    func testSensitiveSpreadsheetTypesStayOutOfHistory() async throws {
         let (directory, defaults, payloads) = try fixture()
         defaults.set(false, forKey: "sensitiveAutoExpireEnabled")
         let clipStore = store(in: directory, defaults: defaults, payloads: payloads)
@@ -453,6 +453,8 @@ final class SpreadsheetPasteTests: XCTestCase {
         XCTAssertFalse(raw.contains("com.microsoft.Excel.XML"), raw)
 
         let reloaded = store(in: directory, defaults: defaults, payloads: payloads)
+        reloaded.toggleReveal(try XCTUnwrap(clipStore.items.first?.id))
+        await reloaded.pendingReveal?.value
         let restored = try XCTUnwrap(reloaded.items.first { $0.privacy == .vault })
         XCTAssertEqual(restored.fullText, secret)
         XCTAssertEqual(restored.extraTypes, extra)

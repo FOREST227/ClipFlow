@@ -8,6 +8,14 @@ final class HistoryIndexTests: XCTestCase {
                                      autoProtectSecrets: false, existingItem: nil)
     }
 
+    func testShortCodeRecaptureWhileOldCodesLockedStaysOutOfSync() {
+        let copy = ClipboardClassifier.makeItem(text: "12345", sourceApp: "Demo",
+            sourceBundleID: nil, autoProtectSecrets: true, existingItem: nil, hasLockedCode: true)
+        XCTAssertTrue(copy.isSensitive)
+        XCTAssertTrue(SensitivePayloadStore.itemsForSyncedDocument([copy]).isEmpty)
+        XCTAssertFalse(note("12345").isSensitive)
+    }
+
     func testExpiryAndRevisionInvalidateBothIndexes() {
         let index = HistoryQueryIndex()
         let now = Date()

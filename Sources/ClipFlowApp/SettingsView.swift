@@ -271,6 +271,12 @@ struct SettingsView: View {
 
     private var privacySettings: some View {
         VStack(alignment: .leading, spacing: 18) {
+            SettingsListGroup(title: "权限与私密库") {
+                SettingsListRow(title: "权限中心", detail: "管理钥匙串、自动粘贴、剪贴板和可选功能") {
+                    Button("管理权限") { store.rerunPermissionCheck() }
+                        .buttonStyle(.bordered)
+                }
+            }
             SettingsListGroup(title: "敏感内容") {
                 SettingsListRow(title: SharedSettingsCopy.protectSecrets, detail: SharedSettingsCopy.protectSecretsDetail) {
                     settingsToggle(SharedSettingsCopy.protectSecrets, isOn: $store.autoProtectSecrets)

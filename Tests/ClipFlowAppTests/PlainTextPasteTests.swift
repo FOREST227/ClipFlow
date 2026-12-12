@@ -135,13 +135,13 @@ final class PlainTextPasteTests: XCTestCase {
         service.paste(item, preferredTarget: nil, plainText: true)
 
         XCTAssertEqual(committed, 0)
-        XCTAssertEqual(trust.prompts, [true])
+        XCTAssertEqual(trust.prompts, [false])
         XCTAssertTrue(PlainTextPaste.containsOnlyPlainString(destination))
         XCTAssertEqual(destination.string(forType: .string), original)
         XCTAssertNil(destination.data(forType: .rtf))
         XCTAssertTrue(store.lastCaptureStatus.contains("辅助功能"))
         XCTAssertTrue(store.lastCaptureStatus.contains("剪贴板"))
-        XCTAssertEqual(store.startupPermissionReport?.title, "自动粘贴需要辅助功能")
+        XCTAssertNil(store.startupPermissionReport)
     }
 
     func testMaskedSecretPastesTheRealTextAndStaysHidden() throws {

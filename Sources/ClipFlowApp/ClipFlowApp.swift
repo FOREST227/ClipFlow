@@ -54,7 +54,11 @@ final class ClipFlowAppDelegate: NSObject, NSApplicationDelegate {
         AppNavigationCenter.shared.openSettingsWindow = { [weak self] in
             self?.showSettingsWindow()
         }
+        if store.initialSetupPending { showSettingsWindow() }
+    }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if store.startupPermissionReport != nil { store.rerunPermissionCheck() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

@@ -39,13 +39,13 @@ final class AccessibilityPromptTests: XCTestCase {
         return (store, trust)
     }
 
-    func testLaunchDoesNotPromptAndFirstPasteDoes() throws {
+    func testFirstRunPermissionCenterAndPasteBothStaySilent() throws {
         let (store, trust) = try makeStore(trusted: false)
         store.start()
         XCTAssertEqual(trust.prompts, [false])
         XCTAssertEqual(store.accessibilityTrusted, false)
-        XCTAssertEqual(store.startupPermissionReport?.title, "启动时发现权限未完整")
-        XCTAssertTrue(store.startupPermissionReport?.message.contains("静默") == true)
+        XCTAssertEqual(store.startupPermissionReport?.title, "设置 ClipFlow 权限")
+        XCTAssertTrue(store.startupPermissionReport?.message.contains("按需") == true)
         XCTAssertTrue(store.startupPermissionReport?.items.contains {
             $0.title == "辅助功能" && $0.detail.contains("系统设置 → 隐私与安全性 → 辅助功能")
         } == true)
@@ -60,21 +60,23 @@ final class AccessibilityPromptTests: XCTestCase {
 
         service.paste(item, preferredTarget: nil)
 
-        XCTAssertEqual(trust.prompts, [false, true])
+        XCTAssertEqual(trust.prompts, [false, false])
         XCTAssertEqual(committed, 0)
         XCTAssertEqual(pasteboard.string(forType: .string), "hello clipboard")
         XCTAssertTrue(store.lastCaptureStatus.contains("剪贴板"))
-        XCTAssertEqual(store.startupPermissionReport?.title, "自动粘贴需要辅助功能")
+        XCTAssertEqual(store.startupPermissionReport?.title, "设置 ClipFlow 权限")
         XCTAssertEqual(store.accessibilityTrusted, false)
         XCTAssertTrue(service.copyToClipboard(item))
-        XCTAssertEqual(trust.prompts, [false, true])
+        XCTAssertEqual(trust.prompts, [false, false])
     }
 
-    func testTrustedPasteStillPromptsCheckWithoutDegrading() throws {
+    func testTrustedPasteChecksSilentlyWithoutDegrading() throws {
         let (store, trust) = try makeStore(trusted: true)
         store.start()
         XCTAssertEqual(trust.prompts, [false])
         XCTAssertEqual(store.accessibilityTrusted, true)
+        XCTAssertNotNil(store.startupPermissionReport)
+        store.dismissStartupPermissionReport()
         XCTAssertNil(store.startupPermissionReport)
 
         store.ingestCopiedText("hello clipboard", sourceApp: "Editor", sourceBundleID: nil)
@@ -86,7 +88,7 @@ final class AccessibilityPromptTests: XCTestCase {
 
         service.paste(item, preferredTarget: nil)
 
-        XCTAssertEqual(trust.prompts, [false, true, false])
+        XCTAssertEqual(trust.prompts, [false, false, false])
         XCTAssertEqual(committed, 1)
         XCTAssertEqual(pasteboard.string(forType: .string), "hello clipboard")
         XCTAssertTrue(store.lastCaptureStatus.hasSuffix("发送粘贴请求"))

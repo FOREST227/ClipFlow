@@ -43,7 +43,7 @@ final class SensitivePersistenceTests: XCTestCase {
         XCTAssertEqual(again.map(\.fullText), ["last item before quit"])
     }
 
-    func testSensitiveItemRoundTripsWithoutPlaintextInHistoryOrSyncedDocument() throws {
+    func testSensitiveItemRoundTripsWithoutPlaintextInHistoryOrSyncedDocument() async throws {
         let (directory, defaults, payloads) = try fixture()
         defaults.set(false, forKey: "sensitiveAutoExpireEnabled")
         let payload = "clip-secret-9f3a2c7b"
@@ -67,6 +67,8 @@ final class SensitivePersistenceTests: XCTestCase {
         XCTAssertEqual(store.items.first { $0.privacy == .vault }?.fullText, payload)
 
         let reloaded = makeStore(in: directory, defaults: defaults, payloads: payloads)
+        reloaded.toggleReveal(storedSecret.id)
+        await reloaded.pendingReveal?.value
         let restored = try XCTUnwrap(reloaded.items.first { $0.privacy == .vault })
         XCTAssertEqual(restored.fullText, payload)
         XCTAssertEqual(restored.snippet, payload)
@@ -84,7 +86,7 @@ final class SensitivePersistenceTests: XCTestCase {
         XCTAssertTrue(cloudRaw.contains("shopping list"))
     }
 
-    func testMigratesPlaintextSensitiveItemsOutOfHistoryFile() throws {
+    func testMigratesPlaintextSensitiveItemsOutOfHistoryFile() async throws {
         let (directory, defaults, payloads) = try fixture()
         defaults.set(false, forKey: "sensitiveAutoExpireEnabled")
         let payload = "legacy-secret-1c4e8a"
@@ -121,11 +123,13 @@ final class SensitivePersistenceTests: XCTestCase {
         XCTAssertEqual(migrated.snippet, "")
 
         let reloaded = makeStore(in: directory, defaults: defaults, payloads: payloads)
+        reloaded.toggleReveal(migrated.id)
+        await reloaded.pendingReveal?.value
         XCTAssertEqual(reloaded.items.first { $0.privacy == .vault }?.fullText, payload)
         XCTAssertEqual(reloaded.items.first { $0.privacy == .vault }?.snippet, payload)
     }
 
-    func testUnchangedSecretDoesNotWriteThePayloadStoreAgain() throws {
+    func testUnchangedSecretDoesNotWriteThePayloadStoreAgain() async throws {
         let (directory, defaults, payloads) = try fixture()
         defaults.set(false, forKey: "sensitiveAutoExpireEnabled")
         let store = makeStore(in: directory, defaults: defaults, payloads: payloads)
@@ -145,6 +149,8 @@ final class SensitivePersistenceTests: XCTestCase {
         XCTAssertEqual(payloads.saveCount, 2)
 
         let reloaded = makeStore(in: directory, defaults: defaults, payloads: payloads)
+        reloaded.toggleReveal(secretID)
+        await reloaded.pendingReveal?.value
         let reloadedSecret = try XCTUnwrap(reloaded.items.first { $0.id == secretID })
         XCTAssertEqual(reloadedSecret.fullText, secret)
         reloaded.togglePin(secretID)
@@ -152,7 +158,7 @@ final class SensitivePersistenceTests: XCTestCase {
         XCTAssertEqual(payloads.saveCount, 2)
     }
 
-    func testUnreadablePayloadStaysMarkedAndIsNotWrittenBack() throws {
+    func testUnreadablePayloadStaysMarkedAndIsNotWrittenBack() async throws {
         let (directory, defaults, payloads) = try fixture()
         defaults.set(false, forKey: "sensitiveAutoExpireEnabled")
         payloads.loadFailure = SensitivePayloadTestFailure()
@@ -172,6 +178,8 @@ final class SensitivePersistenceTests: XCTestCase {
         try JSONEncoder().encode([item]).write(to: historyURL)
 
         let store = makeStore(in: directory, defaults: defaults, payloads: payloads)
+        store.toggleReveal(item.id)
+        await store.pendingReveal?.value
         let loaded = try XCTUnwrap(store.items.first)
         XCTAssertEqual(loaded.secretPayloadUnavailable, true)
         XCTAssertEqual(loaded.fullText, "")

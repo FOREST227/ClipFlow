@@ -156,10 +156,14 @@ enum ClipboardClassifier {
         autoProtectSecrets: Bool,
         existingItem: ClipboardItem?,
         recentSourceBundleIDs: [String] = [],
-        richContent: ClipboardRepresentations.Snapshot = .empty
+        richContent: ClipboardRepresentations.Snapshot = .empty,
+        hasLockedCode: Bool = false
     ) -> ClipboardItem {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let kind: ClipboardKind = existingItem?.kind == .secret ? .secret
+        // A locked OTP cannot be compared with a new copy without prompting.
+        // Protect ambiguous short codes rather than exporting one as ordinary text.
+        let protectCode = hasLockedCode && OTPDetector.isStandaloneCode(normalized)
+        let kind: ClipboardKind = existingItem?.kind == .secret || protectCode ? .secret
             : Self.kind(for: normalized, sourceBundleID: sourceBundleID, recentSourceBundleIDs: recentSourceBundleIDs)
         let detected = Self.privacy(
             for: normalized,

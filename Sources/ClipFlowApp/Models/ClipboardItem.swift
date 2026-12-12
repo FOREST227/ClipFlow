@@ -120,6 +120,11 @@ struct ClipboardItem: Identifiable, Hashable, Codable, Sendable {
         return formatter.localizedString(for: captureTimestamp, relativeTo: Date())
     }
 
+    // Derived from the redacted disk representation. Never persist an unlock flag.
+    var needsExplicitReveal: Bool {
+        !isImage && secretPayloadRef != nil && fullText.isEmpty && snippet.isEmpty
+    }
+
     var isSensitive: Bool {
         kind == .secret || privacy != .standard || localOnly || autoExpire
     }

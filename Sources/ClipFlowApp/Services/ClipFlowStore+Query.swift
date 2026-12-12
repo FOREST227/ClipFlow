@@ -74,6 +74,11 @@ extension ClipFlowStore {
     }
 
     func toggleReveal(_ itemID: UUID) {
+        guard let current = item(withID: itemID) else { return }
+        if current.needsExplicitReveal {
+            requestReveal(current)
+            return
+        }
         if revealedItemIDs.contains(itemID) {
             revealedItemIDs.remove(itemID)
             lastCaptureStatus = "敏感内容已隐藏"
@@ -84,14 +89,17 @@ extension ClipFlowStore {
     }
 
     func isRevealed(_ item: ClipboardItem) -> Bool {
-        item.privacy == .standard || revealedItemIDs.contains(item.id)
+        !item.needsExplicitReveal && (item.privacy == .standard || revealedItemIDs.contains(item.id))
     }
 
     func displaySnippet(for item: ClipboardItem) -> String {
         guard !item.isExpired() else { return "内容已过期" }
+        if unlockingItemID == item.id { return "正在读取所选记录…" }
         if item.secretPayloadUnavailable == true {
-            return SensitivePayloadStore.unreadableStatus
+            return revealFailureMessage(for: item.id)
         }
+        if isLegacyLocked(item) { return "旧记录 · 右键选择「导入这条旧记录」" }
+        if item.needsExplicitReveal { return SensitivePayloadStore.lockedStatus }
         if item.isImage && !isRevealed(item) {
             return "图片预览已隐藏"
         }
@@ -100,9 +108,12 @@ extension ClipFlowStore {
 
     func displayFullText(for item: ClipboardItem) -> String {
         guard !item.isExpired() else { return "内容已过期" }
+        if unlockingItemID == item.id { return "正在读取所选记录…" }
         if item.secretPayloadUnavailable == true {
-            return SensitivePayloadStore.unreadableStatus
+            return revealFailureMessage(for: item.id)
         }
+        if isLegacyLocked(item) { return "旧记录 · 右键选择「导入这条旧记录」" }
+        if item.needsExplicitReveal { return SensitivePayloadStore.lockedStatus }
         if item.isImage && !isRevealed(item) {
             return "图片预览已隐藏"
         }

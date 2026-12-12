@@ -12,6 +12,10 @@ permissions:
 jobs:
   build-and-test:
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        xcode: ['26.3', 'latest-stable']
     defaults:
       run:
         shell: /bin/zsh {0}
@@ -23,7 +27,7 @@ jobs:
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          xcode-version: ${{ matrix.xcode }}
 
       - name: Build and test
         run: |

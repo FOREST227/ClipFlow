@@ -7,6 +7,8 @@ struct QuickPastePanelView: View {
     let onPaste: (ClipboardItem) -> Void
     let onPastePlain: (ClipboardItem) -> Void
     let onOpenLibrary: () -> Void
+    let onPasteNext: () -> Void
+    @ObservedObject private var pasteStack: PasteStackState
     let onClose: () -> Void
     var onPasteSnippet: ((SavedSnippet) -> Void)?
     var onPasteSnippetPlain: ((SavedSnippet) -> Void)?
@@ -28,6 +30,7 @@ struct QuickPastePanelView: View {
 
     init(store: ClipFlowStore, preferredTargetName: String?, onPaste: @escaping (ClipboardItem) -> Void,
          onPastePlain: @escaping (ClipboardItem) -> Void = { _ in },
+         onPasteNext: @escaping () -> Void = {},
          onOpenLibrary: @escaping () -> Void, onClose: @escaping () -> Void,
          onPasteSnippet: ((SavedSnippet) -> Void)? = nil,
          onPasteSnippetPlain: ((SavedSnippet) -> Void)? = nil,
@@ -36,6 +39,8 @@ struct QuickPastePanelView: View {
          initialMode: QuickPastePresentationMode = .list,
          initialSelectionID: UUID? = nil) {
         self.store = store
+        _pasteStack = ObservedObject(wrappedValue: store.pasteStack)
+        self.onPasteNext = onPasteNext
         self.preferredTargetName = preferredTargetName
         self.onPaste = onPaste
         self.onPastePlain = onPastePlain
@@ -60,7 +65,7 @@ struct QuickPastePanelView: View {
     }
 
     private func floatingCarouselBody(clips: [ClipboardItem]) -> some View {
-        let queued = store.pasteStack.queuedItems(from: store.items)
+        let queued = pasteStack.queuedItems(from: store.items)
         return ZStack {
             // Clicking any transparent empty space outside the floating cards closes the HUD.
             Color.clear
@@ -113,9 +118,9 @@ struct QuickPastePanelView: View {
                         .transition(.opacity.combined(with: .offset(y: -6)))
                     } else if let head = queued.first {
                         Button {
-                            guard let next = store.pasteStack.popNext(from: store.items) else { return }
+                            guard pasteStack.queuedIDs.first == head.id else { return }
                             onClose()
-                            onPaste(next)
+                            onPasteNext()
                         } label: {
                             HStack(spacing: 6) {
                                 Circle()
@@ -124,7 +129,7 @@ struct QuickPastePanelView: View {
                                 Text("待贴 ① \(PasteStackTrayView.shortLabel(for: head, store: store))")
                                     .font(.system(size: ClipFlowType.meta, weight: .semibold))
                                     .lineLimit(1)
-                                Text("粘贴下一条 ↩")
+                                Text("粘贴下一条")
                                     .font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
                             }
@@ -452,7 +457,7 @@ struct QuickPastePanelView: View {
         }
         guard !clips.isEmpty else { return false }
         let activeID = carouselHoverState.hoveredID ?? fanProxy.activeCardID?() ?? selection.itemID
-        let selected = clips.first(where: { $0.id == activeID })
+        let selected = clips.first(where: { $0.id == selection.itemID })
         switch command {
         case .moveUp, .moveDown:
             carouselHoverState.hoveredID = nil
@@ -465,7 +470,7 @@ struct QuickPastePanelView: View {
             guard clips.indices.contains(index) else { return false }
             paste(clips[index], plainText: false)
         case .toggleDetails:
-            let target = selected ?? clips[0]
+            let target = clips.first(where: { $0.id == activeID }) ?? selected ?? clips[0]
             selection.itemID = target.id
             inspector.open(itemID: target.id, reduceMotion: reduceMotion, source: fanProxy.sourceAnchor(for: target.id))
         case .showHistory, .showSnippets, .reorder:

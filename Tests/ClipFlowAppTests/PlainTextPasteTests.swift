@@ -103,7 +103,7 @@ final class PlainTextPasteTests: XCTestCase {
         XCTAssertEqual(kept.rtfData, rtf)
         XCTAssertEqual(kept.htmlData, html)
         XCTAssertEqual(kept.fileURLs, [file.absoluteString])
-        XCTAssertTrue(store.lastCaptureStatus.hasPrefix("已粘贴纯文本"))
+        XCTAssertTrue(store.lastCaptureStatus.hasSuffix("发送纯文本粘贴请求"))
 
         let richBoard = pasteboard()
         XCTAssertTrue(service.restore(kept, to: richBoard))

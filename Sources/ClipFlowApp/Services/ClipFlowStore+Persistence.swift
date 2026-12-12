@@ -58,7 +58,8 @@ extension ClipFlowStore {
         DetailTextPrewarmer.shared.prewarm(items: slice, store: self, priority: priority)
 
         var uncachedImages: [(filename: String, url: URL)] = []
-        for item in slice where item.isImage && !item.isExpired() {
+        for item in slice where item.isImage && !item.isSensitive && !item.isExpired() {
+            if inFlightPrewarmFilenames.count >= 16 { break }
             guard let filename = item.imageFilename else { continue }
             if imagePreviewCache.object(forKey: filename as NSString) == nil,
                !inFlightPrewarmFilenames.contains(filename),
@@ -89,7 +90,9 @@ extension ClipFlowStore {
                     await MainActor.run { [weak self] in
                         guard let self else { return }
                         self.inFlightPrewarmFilenames.remove(filename)
-                        if let cgImage {
+                        if let cgImage, self.items.contains(where: {
+                            $0.imageFilename == filename && !$0.isSensitive && !$0.isExpired()
+                        }) {
                             let key = filename as NSString
                             if self.imagePreviewCache.object(forKey: key) == nil {
                                 self.imagePreviewCache.setObject(NSImage(cgImage: cgImage, size: .zero), forKey: key, cost: cost)
@@ -223,6 +226,8 @@ extension ClipFlowStore {
         pendingPersistWorkItem = nil
         // Let a cancelled encode finish before the latest snapshot replaces it.
         persistenceQueue.sync {}
+        // Snippets have their own file and load-error guard, independent of history.
+        defer { flushPendingSnippets() }
         // A failed load must keep the original history file. There is nothing safe to write.
         guard historyLoadError == nil else {
             if historyWriter.flush() == .failed {
@@ -235,7 +240,6 @@ extension ClipFlowStore {
         } catch {
             report(error)
         }
-        flushPendingSnippets()
     }
 
     /// Writes the latest history snapshot now and drops the delayed copy.

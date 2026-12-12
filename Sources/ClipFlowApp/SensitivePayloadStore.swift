@@ -85,7 +85,26 @@ final class SensitivePayloadStore {
 
     /// Drops anything that could carry a secret before it is written to the synced document.
     static func itemsForSyncedDocument(_ items: [ClipboardItem]) -> [ClipboardItem] {
-        items.filter { !$0.isSensitive && $0.secretPayloadRef == nil }
+        items.compactMap { item in
+            guard canMirror(item) else { return nil }
+            // Explicit v1 projection: never inherit new local payload fields by default.
+            return ClipboardItem(
+                id: item.id, title: item.title, snippet: item.snippet, fullText: item.fullText,
+                sourceApp: item.sourceApp, sourceBundleID: item.sourceBundleID, createdAt: item.createdAt,
+                kind: item.kind, privacy: .standard, labels: item.labels, pinned: item.pinned,
+                localOnly: false, autoExpire: false, pasteTargets: item.pasteTargets, expiresAt: nil,
+                imageFilename: item.isImage ? item.imageFilename : nil,
+                imageWidth: item.isImage ? item.imageWidth : nil,
+                imageHeight: item.isImage ? item.imageHeight : nil,
+                imageSignature: item.isImage ? item.imageSignature : nil,
+                capturedAt: item.capturedAt, pinnedAt: item.pinnedAt, secretPayloadRef: nil
+            )
+        }
+    }
+
+    static func canMirror(_ item: ClipboardItem) -> Bool {
+        !item.isSensitive && item.secretPayloadRef == nil && item.secretPayloadUnavailable != true
+            && (item.fileURLs?.isEmpty ?? true)
     }
 
     static func materialize(

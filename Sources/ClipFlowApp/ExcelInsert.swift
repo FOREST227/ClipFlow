@@ -154,6 +154,8 @@ enum ExcelInsertContext {
 enum ExcelInsertOutcome: Equatable {
     case inserted
     case notPermitted
+    case pasteFailed
+    case formatFailed
     case failed
 }
 
@@ -170,6 +172,39 @@ enum ExcelCellInserter {
             set destRange to get resize anchorCell row size \(rows) column size \(columns)
             insert into range destRange shift \(shift.appleScriptTerm)
             select anchorCell
+        end tell
+        """
+    }
+
+    /// One Excel request keeps all three stages bound to the same sheet and anchor.
+    static func transaction(grid: SpreadsheetInsertRange, shift: SpreadsheetShift,
+                            formats: [SpreadsheetCellFormat]) -> String {
+        let lines = formats.filter {
+            $0.row < grid.rows && $0.column < grid.columns
+        }.compactMap(SpreadsheetReplay.formatStatement)
+        return """
+        tell application "Microsoft Excel"
+            if (count of workbooks) is 0 then error "ClipFlow: no workbook"
+            set targetBook to active workbook
+            set targetSheet to active sheet
+            set anchorCell to active cell
+            set destRange to get resize anchorCell row size \(grid.rows) column size \(grid.columns)
+            if (active workbook is not targetBook) or (active sheet is not targetSheet) or (active cell is not anchorCell) then error "ClipFlow: selection changed"
+            insert into range destRange shift \(shift.appleScriptTerm)
+            try
+                if (active workbook is not targetBook) or (active sheet is not targetSheet) then error "ClipFlow: sheet changed"
+                select anchorCell
+                if (active cell is not anchorCell) then error "ClipFlow: selection changed"
+                paste worksheet targetSheet
+            on error
+                error "ClipFlow: paste failed" number -27101
+            end try
+            try
+                if (active workbook is not targetBook) or (active sheet is not targetSheet) then error "ClipFlow: sheet changed"
+        \(lines.joined(separator: "\n"))
+            on error
+                error "ClipFlow: format failed" number -27102
+            end try
         end tell
         """
     }
@@ -207,6 +242,8 @@ enum ExcelAppleScript {
         let number = (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue
             ?? (error["NSAppleScriptErrorNumber"] as? Int)
             ?? 0
+        if number == -27101 { return .pasteFailed }
+        if number == -27102 { return .formatFailed }
         let message = error[NSAppleScript.errorMessage] as? String
         if ExcelCellInserter.isPermissionDenial(number: number, message: message) {
             return .notPermitted

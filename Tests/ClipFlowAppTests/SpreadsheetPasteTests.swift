@@ -373,16 +373,21 @@ final class SpreadsheetPasteTests: XCTestCase {
         XCTAssertFalse(titles(for: plain, store: clipStore, excelBundleIDs: [SpreadsheetClipboard.excelBundleID]).contains("插入到 Excel（下移单元格）"))
     }
 
-    func testInsertFallsBackToPasteWhenExcelRefusesOrIsMissing() throws {
+    func testInsertNeverFallsBackToOrdinaryPasteAndReportsTheFailedStage() throws {
         let (directory, defaults, payloads) = try fixture()
-        let clipStore = store(in: directory, defaults: defaults, payloads: payloads)
+        let clipStore = ClipFlowStore(
+            storageDirectory: directory, defaults: defaults, payloadRepository: payloads,
+            accessibility: RecordingAccessibilityTrust(trusted: true)
+        )
         let source = pasteboard()
         let monitor = ClipboardMonitor(store: clipStore, pasteboard: source)
         write(source, excelRecords(tiff: try tiffData()))
         monitor.poll(sourceApplication: nil)
         let item = try XCTUnwrap(clipStore.items.first)
         let destination = pasteboard()
-        let service = PasteService(store: clipStore, pasteboard: destination, commitPaste: { _ in })
+        var ordinaryPastes = 0
+        let service = PasteService(store: clipStore, pasteboard: destination,
+                                   commitPaste: { _ in ordinaryPastes += 1 })
 
         let wasRunning = ExcelAvailability.isRunning
         let wasApplication = ExcelAvailability.application
@@ -392,24 +397,38 @@ final class SpreadsheetPasteTests: XCTestCase {
         }
 
         ExcelAvailability.isRunning = { false }
-        service.insertIntoExcel(item, shift: .down) { _ in .inserted }
-        XCTAssertEqual(clipStore.lastCaptureStatus, "Excel 没有在运行，已改为普通粘贴。")
-        XCTAssertEqual(destination.string(forType: .string), tsv)
-        XCTAssertEqual(destination.data(forType: NSPasteboard.PasteboardType("com.microsoft.Excel.Biff8")), Data([0xD0, 0xCF, 0x11, 0xE0, 0x01]))
+        destination.clearContents()
+        destination.setString("previous", forType: .string)
+        service.insertIntoExcel(item, shift: .down) { _ in XCTFail(); return .failed }
+        XCTAssertTrue(clipStore.lastCaptureStatus.contains("未插入"))
+        XCTAssertEqual(destination.string(forType: .string), "previous")
 
         ExcelAvailability.isRunning = { true }
         ExcelAvailability.application = { nil }
-        service.insertIntoExcel(item, shift: .right) { _ in .notPermitted }
-        XCTAssertEqual(clipStore.lastCaptureStatus, "未获得控制 Excel 的权限，已改为普通粘贴。")
+        service.insertIntoExcel(item, shift: .right) { _ in XCTFail(); return .failed }
+        XCTAssertEqual(destination.string(forType: .string), "previous")
+        ExcelAvailability.application = { .current }
+        let failures: [(ExcelInsertOutcome, String)] = [
+            (.notPermitted, "未获得控制"), (.failed, "无法确认"),
+            (.pasteFailed, "粘贴未确认"), (.formatFailed, "格式恢复未完成")
+        ]
+        for (outcome, message) in failures {
+            var count = 0
+            service.insertIntoExcel(item, shift: .right) { _ in count += 1; return outcome }
+            XCTAssertEqual(count, 1)
+            XCTAssertTrue(clipStore.lastCaptureStatus.contains(message))
+            XCTAssertEqual(ordinaryPastes, 0)
+        }
+        XCTAssertEqual(destination.string(forType: .string), tsv)
+        XCTAssertEqual(destination.data(forType: NSPasteboard.PasteboardType("com.microsoft.Excel.Biff8")), Data([0xD0, 0xCF, 0x11, 0xE0, 0x01]))
         XCTAssertEqual(destination.data(forType: NSPasteboard.PasteboardType("com.microsoft.Excel.XML")), Data("<worksheet>cells</worksheet>".utf8))
-
-        service.insertIntoExcel(item, shift: .down) { _ in .failed }
-        XCTAssertEqual(clipStore.lastCaptureStatus, "无法在当前工作表插入单元格，已改为普通粘贴。")
-
         service.insertIntoExcel(item, shift: .down) { script in
             XCTAssertTrue(script.contains("row size 2"))
             XCTAssertTrue(script.contains("column size 2"))
             XCTAssertTrue(script.contains("shift down"))
+            XCTAssertTrue(script.contains("active sheet is not targetSheet"))
+            XCTAssertTrue(script.contains("active cell is not anchorCell"))
+            XCTAssertTrue(script.contains("paste worksheet targetSheet"))
             return .inserted
         }
         XCTAssertEqual(clipStore.lastCaptureStatus, "已在 Excel 中插入 2×2 个单元格（下移）并粘贴")

@@ -5,6 +5,11 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PATH="${1:-$ROOT_DIR/dist/ClipFlow.app}"
 IDENTITY_FILE="$HOME/Library/Application Support/ClipFlow/signing/identity.sha1"
 
+if [[ "${CLIPFLOW_DISTRIBUTION:-0}" == "1" && "${CLIPFLOW_ADHOC_SIGN:-0}" == "1" ]]; then
+  echo "Distribution cannot use ad-hoc signing." >&2
+  exit 1
+fi
+
 if [[ "${CLIPFLOW_ADHOC_SIGN:-0}" == "1" ]]; then
   SIGNING_IDENTITY="-"
   echo "WARNING: Explicit ad-hoc build; permissions may not survive upgrades." >&2
@@ -27,7 +32,7 @@ else
 fi
 
 if [[ "$APP_PATH" == "--check" ]]; then
-  echo "Signing identity: $SIGNING_IDENTITY"
+  echo "Signing mode checked."
   exit 0
 fi
 
@@ -39,6 +44,14 @@ fi
 
 if [[ "$SIGNING_IDENTITY" == "-" ]]; then
   /usr/bin/codesign --force --sign - "$APP_PATH"
+elif [[ "${CLIPFLOW_DISTRIBUTION:-0}" == "1" ]]; then
+  /usr/bin/codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime \
+    --entitlements "$ROOT_DIR/scripts/distribution.entitlements" "$APP_PATH"
+  details="$(/usr/bin/codesign -dv --verbose=4 "$APP_PATH" 2>&1)"
+  grep -q '^Authority=Developer ID Application:' <<< "$details" || {
+    echo "Distribution requires Developer ID Application." >&2
+    exit 1
+  }
 else
   # Bind identity to the stable certificate and bundle ID, never the binary hash.
   /usr/bin/codesign --force --sign "$SIGNING_IDENTITY" --timestamp=none \

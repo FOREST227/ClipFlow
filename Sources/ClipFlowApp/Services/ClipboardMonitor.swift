@@ -11,7 +11,7 @@ final class ClipboardMonitor {
     /// Tests advance this instead of waiting for wall-clock expiry.
     var now: () -> Date = { Date() }
     private var captureGeneration = 0
-    private var captureInFlight = false
+    private(set) var captureInFlight = false
     /// PNG decode, encode, and hash. Tests replace this to pause that work.
     var encodeImage: @Sendable (ClipboardImageEncoder.Source) -> EncodedClipboardImage? = { source in
         ClipboardImageEncoder.encode(source)
@@ -164,6 +164,7 @@ final class ClipboardMonitor {
     ) {
         captureInFlight = true
         let generation = captureGeneration
+        let policy = store.capturePolicyRevision
         let encode = encodeImage
         Task { @MainActor [weak self] in
             let encoded = await Task.detached(priority: .userInitiated) {
@@ -172,6 +173,7 @@ final class ClipboardMonitor {
             self?.finishImageCapture(
                 encoded,
                 generation: generation,
+                policy: policy,
                 changeCount: changeCount,
                 sourceApp: sourceApp,
                 sourceBundleID: sourceBundleID
@@ -182,6 +184,7 @@ final class ClipboardMonitor {
     private func finishImageCapture(
         _ encoded: EncodedClipboardImage?,
         generation: Int,
+        policy: Int,
         changeCount: Int,
         sourceApp: String,
         sourceBundleID: String?
@@ -194,7 +197,8 @@ final class ClipboardMonitor {
         }
 
         lastChangeCount = changeCount
-        guard let encoded else { return }
+        guard policy == store.capturePolicyRevision, !store.capturePaused,
+              !store.isExcluded(bundleID: sourceBundleID), let encoded else { return }
         store.ingestCopiedImage(
             encoded.pngData,
             size: encoded.size,

@@ -4,6 +4,8 @@ enum ClipFlowCloudSyncPhase: Equatable {
     case disabled
     case pending
     case syncing
+    case stopping
+    case partial
     case active
     case unavailable
     case failed(String)
@@ -12,6 +14,8 @@ enum ClipFlowCloudSyncPhase: Equatable {
         switch self {
         case .disabled, .pending: "未同步"
         case .syncing: "同步中"
+        case .stopping: "正在停止"
+        case .partial: "部分失败"
         case .active: "已同步"
         case .unavailable, .failed: "同步失败"
         }
@@ -77,19 +81,24 @@ struct ClipFlowCloudSyncCoordinator: Sendable {
         tombstones: [UUID: Date],
         maxItems: Int
     ) throws -> ClipFlowCloudSyncResult {
+        try Task.checkCancellation()
         let locations = try resolveLocations()
         try prepareUbiquitousItem(at: locations.historyURL)
 
+        let privateIDs = Set(localItems.lazy.filter { !SensitivePayloadStore.canMirror($0) }.map(\.id))
+        let portable = SensitivePayloadStore.itemsForSyncedDocument(localItems)
         let merged = try ClipFlowCloudSyncFile.coordinate(fileAt: locations.historyURL) { readURL, writeURL in
             let remoteState = try ClipFlowCloudSyncFile.readState(at: readURL)
             let merged = ClipFlowHistoryMerge.merge(
-                localItems: localItems,
-                remoteItems: remoteState.items,
+                localItems: portable,
+                remoteItems: SensitivePayloadStore.itemsForSyncedDocument(remoteState.items)
+                    .filter { !privateIDs.contains($0.id) },
                 localTombstones: tombstones,
                 remoteTombstones: remoteState.tombstones,
                 maxItems: maxItems
             )
             for item in merged.items where item.isImage {
+                try Task.checkCancellation()
                 try prepareCloudAssetIfNeeded(for: item, cloudImagesDirectoryURL: locations.imagesURL)
             }
             try ClipFlowCloudSyncFile.writeIfChanged(merged, replacing: remoteState, at: writeURL)
@@ -99,8 +108,20 @@ struct ClipFlowCloudSyncCoordinator: Sendable {
         // iCloud may deliver an image before the history that references it.
         // A single device's snapshot cannot prove a remote asset is orphaned.
         // Only local assets are garbage-collected until coordinated remote GC exists.
-        let localReadyItems = merged.items.filter {
-            ensureLocalAssetIfNeeded(for: $0, cloudImagesDirectoryURL: locations.imagesURL)
+        // Keep exact local representations even when another device changed only pin metadata.
+        let originals = Dictionary(localItems.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var localReadyItems: [ClipboardItem] = []
+        for var row in merged.items {
+            try Task.checkCancellation()
+            guard ensureLocalAssetIfNeeded(for: row, cloudImagesDirectoryURL: locations.imagesURL) else { continue }
+            if let source = originals[row.id], source.captureTimestamp == row.captureTimestamp,
+               source.kind == row.kind, source.fullText == row.fullText {
+                row.rtfData = source.rtfData
+                row.htmlData = source.htmlData
+                row.extraTypes = source.extraTypes
+                row.fileURLs = source.fileURLs
+            }
+            localReadyItems.append(row)
         }
 
         return ClipFlowCloudSyncResult(
@@ -143,6 +164,7 @@ struct ClipFlowCloudSyncCoordinator: Sendable {
         localSnippets: [SavedSnippet],
         tombstones: [UUID: Date]
     ) throws -> ClipFlowSnippetSyncResult {
+        try Task.checkCancellation()
         let locations = try resolveLocations()
         try prepareUbiquitousItem(at: locations.snippetsURL)
 
@@ -175,11 +197,9 @@ struct ClipFlowCloudSyncCoordinator: Sendable {
             return
         }
 
-        if fileManager.fileExists(atPath: cloudURL.path) {
-            try? fileManager.removeItem(at: cloudURL)
-        }
-
-        try fileManager.copyItem(at: localURL, to: cloudURL)
+        let bytes = try Data(contentsOf: localURL, options: .mappedIfSafe)
+        try Task.checkCancellation()
+        try bytes.write(to: cloudURL, options: .atomic)
     }
 
     private func ensureLocalAssetIfNeeded(for item: ClipboardItem, cloudImagesDirectoryURL: URL) -> Bool {
@@ -198,9 +218,7 @@ struct ClipFlowCloudSyncCoordinator: Sendable {
         }
 
         do {
-            if fileManager.fileExists(atPath: localURL.path) {
-                try fileManager.removeItem(at: localURL)
-            }
+            try Task.checkCancellation()
             try fileManager.copyItem(at: cloudURL, to: localURL)
             return true
         } catch {
@@ -284,7 +302,8 @@ final class ClipFlowSnippetMerge {
         remoteTombstones: [UUID: Date],
         now: Date = Date()
     ) -> ClipFlowMergedSnippets {
-        let tombstones = prune(mergeTombstones(localTombstones, remoteTombstones), now: now)
+        // A v1 document carries no device acknowledgements. Age alone cannot prove delivery.
+        let tombstones = mergeTombstones(localTombstones, remoteTombstones)
         var byID: [UUID: SavedSnippet] = [:]
         for snippet in remoteSnippets + localSnippets {
             guard !snippet.localOnly, shouldKeep(snippet, tombstones: tombstones) else { continue }
@@ -312,11 +331,6 @@ final class ClipFlowSnippetMerge {
             }
         }
         return merged
-    }
-
-    private static func prune(_ tombstones: [UUID: Date], now: Date) -> [UUID: Date] {
-        let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
-        return tombstones.filter { $0.value >= cutoff }
     }
 
     private static func preferred(_ lhs: SavedSnippet, _ rhs: SavedSnippet) -> SavedSnippet {
@@ -353,7 +367,8 @@ final class ClipFlowHistoryMerge {
         maxItems: Int,
         now: Date = Date()
     ) -> ClipFlowMergedHistory {
-        let tombstones = prune(mergeTombstones(localTombstones, remoteTombstones), now: now)
+        // A v1 document carries no device acknowledgements. Age alone cannot prove delivery.
+        let tombstones = mergeTombstones(localTombstones, remoteTombstones)
         var byID: [UUID: ClipboardItem] = [:]
         for item in remoteItems + localItems {
             guard !item.isSensitive, shouldKeep(item, tombstones: tombstones) else { continue }
@@ -390,11 +405,6 @@ final class ClipFlowHistoryMerge {
             }
         }
         return merged
-    }
-
-    private static func prune(_ tombstones: [UUID: Date], now: Date) -> [UUID: Date] {
-        let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
-        return tombstones.filter { $0.value >= cutoff }
     }
 
     /// Newer capture wins. When the capture is unchanged, the later pin edit wins.
@@ -456,7 +466,9 @@ final class ClipFlowCloudSyncFile {
         }
         do {
             let data = try Data(contentsOf: url)
-            return try JSONDecoder().decode(ClipFlowCloudSyncState.self, from: data)
+            let state = try JSONDecoder().decode(ClipFlowCloudSyncState.self, from: data)
+            guard state.schemaVersion == 1 else { throw ClipFlowCloudSyncError.invalidState }
+            return state
         } catch {
             throw ClipFlowCloudSyncError.invalidState
         }
@@ -488,6 +500,7 @@ final class ClipFlowCloudSyncFile {
         if let existing = try? Data(contentsOf: url), existing == data {
             return
         }
+        try Task.checkCancellation()
         do {
             try data.write(to: url, options: [.atomic])
         } catch {
@@ -501,7 +514,9 @@ final class ClipFlowCloudSyncFile {
         }
         do {
             let data = try Data(contentsOf: url)
-            return try JSONDecoder().decode(ClipFlowSnippetSyncState.self, from: data)
+            let state = try JSONDecoder().decode(ClipFlowSnippetSyncState.self, from: data)
+            guard state.schemaVersion == 1 else { throw ClipFlowCloudSyncError.invalidState }
+            return state
         } catch {
             throw ClipFlowCloudSyncError.invalidState
         }
@@ -534,6 +549,7 @@ final class ClipFlowCloudSyncFile {
         if let existing = try? Data(contentsOf: url), existing == data {
             return
         }
+        try Task.checkCancellation()
         do {
             try data.write(to: url, options: [.atomic])
         } catch {

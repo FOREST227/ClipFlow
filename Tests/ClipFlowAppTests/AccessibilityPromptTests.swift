@@ -86,10 +86,10 @@ final class AccessibilityPromptTests: XCTestCase {
 
         service.paste(item, preferredTarget: nil)
 
-        XCTAssertEqual(trust.prompts, [false, true])
+        XCTAssertEqual(trust.prompts, [false, true, false])
         XCTAssertEqual(committed, 1)
         XCTAssertEqual(pasteboard.string(forType: .string), "hello clipboard")
-        XCTAssertTrue(store.lastCaptureStatus.hasPrefix("已粘贴"))
+        XCTAssertTrue(store.lastCaptureStatus.hasSuffix("发送粘贴请求"))
         XCTAssertNil(store.startupPermissionReport)
     }
 

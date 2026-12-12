@@ -45,12 +45,15 @@ final class FolioTimeDeckTests: XCTestCase {
         store.delete(queued[1].id)
         XCTAssertEqual(store.pasteStack.queuedItems(from: store.items).map(\.fullText), ["First snippet", "Third snippet"])
 
-        // FIFO pop order
-        let firstOut = store.pasteStack.popNext(from: store.items)
-        XCTAssertEqual(firstOut?.fullText, "First snippet")
-        let secondOut = store.pasteStack.popNext(from: store.items)
-        XCTAssertEqual(secondOut?.fullText, "Third snippet")
-        XCTAssertNil(store.pasteStack.popNext(from: store.items))
+        // Only the current head can advance. Repeating its completion is harmless.
+        let first = queued[0], third = queued[2]
+        store.pasteStack.advance(third.id)
+        XCTAssertEqual(store.pasteStack.queuedIDs, [first.id, third.id])
+        store.pasteStack.advance(first.id)
+        store.pasteStack.advance(first.id)
+        XCTAssertEqual(store.pasteStack.queuedIDs, [third.id])
+        store.pasteStack.advance(third.id)
+        XCTAssertTrue(store.pasteStack.queuedIDs.isEmpty)
     }
 
     func testFolioTimeDeckRendersAndSwitchesSelectionWithoutStoreBroadcast() throws {

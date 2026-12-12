@@ -93,14 +93,7 @@ enum SpreadsheetReplay {
         """
     }
 
-    static let pasteScript = """
-    tell application "Microsoft Excel"
-        if (count of workbooks) is 0 then error "ClipFlow: no workbook"
-        paste worksheet active sheet
-    end tell
-    """
-
-    private static func formatStatement(_ cell: SpreadsheetCellFormat) -> String? {
+    static func formatStatement(_ cell: SpreadsheetCellFormat) -> String? {
         guard cell.row >= 0, cell.column >= 0 else { return nil }
         let target = "    set targetCell to get offset anchorCell row offset \(cell.row) column offset \(cell.column)"
         // A General cell parses "2025-11-01" and "5026.70505" as values. Text has to be written while the

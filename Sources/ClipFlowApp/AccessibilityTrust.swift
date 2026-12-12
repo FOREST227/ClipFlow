@@ -54,24 +54,52 @@ final class AccessibilityTrust: AccessibilityTrustChecking {
     }
 }
 
-/// Posts the synthetic Command-V used after a trusted auto-paste.
+/// System boundaries for one paste request. The clock and target are injected in tests.
 @MainActor
-final class PasteShortcutSender {
-    static func commit(_ target: NSRunningApplication?) {
-        target?.activate(options: [.activateAllWindows])
-        DispatchQueue.main.asyncAfter(deadline: .now() + ClipFlowMotion.pasteActivationDelay) {
-            send()
-        }
-    }
+struct PasteDelivery {
+    var activate: (NSRunningApplication) -> Bool
+    var schedule: (@escaping @MainActor @Sendable () -> Void) -> Void
+    var isFrontmost: (NSRunningApplication) -> Bool
+    var send: (NSRunningApplication) -> Bool
+    var defaultTarget: () -> NSRunningApplication? = { nil }
 
-    static func send() {
-        let source = CGEventSource(stateID: .hidSystemState)
-        let keyCodeV: CGKeyCode = 9
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCodeV, keyDown: true)
-        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCodeV, keyDown: false)
-        keyDown?.flags = .maskCommand
-        keyUp?.flags = .maskCommand
-        keyDown?.post(tap: .cghidEventTap)
-        keyUp?.post(tap: .cghidEventTap)
-    }
+    // Compare opaque window identities only. Do not read window titles or text.
+    var focusedWindow: (NSRunningApplication) -> CFTypeRef? = { _ in nil }
+
+    static let live = PasteDelivery(
+        activate: { target in
+            guard !target.isTerminated, target.processIdentifier > 0,
+                  target != NSRunningApplication.current else { return false }
+            if target.isActive { return true }
+            guard NSWorkspace.shared.frontmostApplication == NSRunningApplication.current else { return false }
+            return target.activate(options: [])
+        },
+        schedule: { action in
+            DispatchQueue.main.asyncAfter(deadline: .now() + ClipFlowMotion.pasteActivationDelay, execute: action)
+        },
+        isFrontmost: { target in
+            !target.isTerminated && target.isActive && NSWorkspace.shared.frontmostApplication == target
+        },
+        send: { target in
+            let source = CGEventSource(stateID: .hidSystemState)
+            let keyCodeV: CGKeyCode = 9
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCodeV, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: keyCodeV, keyDown: false),
+                  !target.isTerminated else { return false }
+            down.flags = .maskCommand
+            up.flags = .maskCommand
+            // Never deliver to an unrelated process if focus changes after the final check.
+            down.postToPid(target.processIdentifier)
+            up.postToPid(target.processIdentifier)
+            return true
+        },
+        focusedWindow: { target in
+            guard !target.isTerminated, target.processIdentifier > 0 else { return nil }
+            let app = AXUIElementCreateApplication(target.processIdentifier)
+            AXUIElementSetMessagingTimeout(app, 0.05)
+            var window: CFTypeRef?
+            let result = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window)
+            return result == .success ? window : nil
+        }
+    )
 }

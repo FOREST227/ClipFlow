@@ -50,7 +50,7 @@ GitHub 托管构建机没有本机私钥，因此现有发布流程显式使用 
 生成三种架构的安装包：
 
 ```bash
-zsh scripts/build_release_dmg.sh v0.1.1
+zsh scripts/build_release_dmg.sh v0.4.0
 ```
 
 ## 离线渲染资源
@@ -71,3 +71,24 @@ swift test --filter DocumentationScreenshotTests
 ~~~
 
 未设置截图目录时，此导出测试会跳过。生成后需人工检查图片。
+
+## 本地质量门禁与正式分发边界
+
+CI 对照已验证的 Xcode 26.3 和最新稳定版。标签构建只产出临时签名的 QA 包，不创建或覆盖公开 Release。测试版本由构建参数传入，源码默认版本字段不代表公开发行。
+
+在一次性副本根目录运行以下命令。不要设置真实 Excel 或截图开关。基准仅在测试进程内构造窗口和合成历史；布局耗时不等于硬件热键到光子延迟。
+
+~~~sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+unset CLIPFLOW_LIVE_EXCEL
+xcrun swift test -j 4
+CLIPFLOW_BENCHMARK=1 xcrun swift test -j 4 -c release --filter 'IsolationBenchmarkTests|AttachmentShadowTests'
+CLIPFLOW_ADHOC_SIGN=1 CLIPFLOW_BUILD_NUMBER=38 zsh scripts/build_release_dmg.sh v0.4.0
+zsh scripts/verify_release.sh v0.4.0 local
+~~~
+
+验证脚本只读挂载刚生成的镜像，并核对摘要、签名、版本、架构和打包前后可执行文件。local 通过不代表 Developer ID、公证、系统安装、升级权限或真机通过。CLIPFLOW_DISTRIBUTION=1 为单独的正式签名选项，不能与临时签名同时使用。仅在另获签名和外发授权后才可用独立的 Developer ID 发行身份制作正式包、提交公证并装订。装订会改变镜像字节，须重新生成校验文件，执行同一脚本的 distribution 模式并核实拟发布包 SHA-256。
+
+升级前在隔离账户核实：macOS 12 与当前系统，Intel 与 Apple 芯片；空白安装、同签名升级、拒绝及撤回辅助功能、屏幕阅读及减少动画、退出重开。只用新建测试数据。Excel 实机测试需单独授权，会占用真实剪贴板；23×6 样本完全合成，不再依赖用户历史。未实测的平台或权限组合不得标为通过。
+
+附件外置目前仅在 AttachmentShadowTests 中对照。缺件或校验失败应保留旧文件，不自动切换生产写入器。文稿同步 v1 没有设备接收回执，删除记录不能只按年龄丢弃；跟踪删除标记增长，后续再做带世代和确认机制的清理。

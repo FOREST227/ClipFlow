@@ -40,6 +40,14 @@ struct MenuBarView: View {
                             .background(FolioTheme.sageAccent(for: colorScheme).opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
                     Spacer(minLength: 6)
+                    if let id = pasteStack.manualHead, store.item(withID: id) != nil {
+                        Button("已手动粘贴") { pasteStack.advance(id) }
+                            .help("确认已手动粘贴，移出队首，不再发送按键")
+                    } else if let id = pasteStack.lastAdvanced, store.item(withID: id) != nil {
+                        Button("放回队首") { pasteStack.undoAdvance() }
+                            .disabled(pasteStack.queuedIDs.count >= pasteStack.maxCapacity)
+                            .help("只恢复队位，不自动粘贴")
+                    }
                     Toggle("顺序粘贴", isOn: $pasteStack.autoCollectEnabled)
                         .labelsHidden()
                         .toggleStyle(FolioSwitchToggleStyle())

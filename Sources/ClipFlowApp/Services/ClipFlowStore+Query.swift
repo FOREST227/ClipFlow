@@ -2,14 +2,8 @@ import SwiftUI
 
 extension ClipFlowStore {
     var filteredItems: [ClipboardItem] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = sortedItems.filter(matchesSelectedCategory)
-
-        guard !query.isEmpty else {
-            return base
-        }
-
-        return base.filter { ClipboardSearch.matches($0, query: query) }
+        let rows = queryIndex.rows(items, revision: itemsRevision, query: searchText)
+        return selectedCategory == .all ? rows : rows.filter(matchesSelectedCategory)
     }
 
     var selectedItem: ClipboardItem? {
@@ -56,9 +50,14 @@ extension ClipFlowStore {
     }
 
     var quickPasteItems: [ClipboardItem] {
-        let pins = sortedItems.filter(\.pinned)
-        let recent = sortedItems.filter { !$0.pinned }
-        return Array((pins + recent).prefix(50))
+        let ordered = sortedItems
+        var deck = Array(ordered.prefix(50))
+        // Keep one recent copy reachable even if pins fill the entire default deck.
+        if deck.count == 50, deck.last?.pinned == true,
+           let recent = ordered.dropFirst(50).first(where: { !$0.pinned }) {
+            deck[49] = recent
+        }
+        return deck
     }
 
     func count(for category: ClipCategory) -> Int {
@@ -115,13 +114,9 @@ extension ClipFlowStore {
 
     func hudItems(matching query: String) -> [ClipboardItem] {
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = quickPasteItems.isEmpty ? recentItems : quickPasteItems
-
-        guard !normalized.isEmpty else {
-            return base
-        }
-
-        return base.filter { ClipboardSearch.matches($0, query: normalized) }
+        guard !normalized.isEmpty else { return quickPasteItems }
+        // The deck limit only applies to browsing, never to the search corpus.
+        return queryIndex.rows(items, revision: itemsRevision, query: normalized)
     }
 
     var protectedCount: Int {
@@ -137,7 +132,7 @@ extension ClipFlowStore {
     }
 
     private var sortedItems: [ClipboardItem] {
-        sortItems(items.filter { !$0.isExpired() })
+        queryIndex.rows(items, revision: itemsRevision)
     }
 
     private func masked(text: String) -> String {
@@ -146,14 +141,9 @@ extension ClipFlowStore {
     }
 
     func ensureSelectionStillValid() {
-        guard let selectedItemID else {
-            self.selectedItemID = filteredItems.first?.id
-            return
-        }
-
-        if !filteredItems.contains(where: { $0.id == selectedItemID }) {
-            self.selectedItemID = filteredItems.first?.id
-        }
+        let results = filteredItems
+        if let selectedItemID, results.contains(where: { $0.id == selectedItemID }) { return }
+        selectedItemID = results.first?.id
     }
 
     private func matchesSelectedCategory(_ item: ClipboardItem) -> Bool {

@@ -1,4 +1,4 @@
-name: Release
+name: Release candidate
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-release:
@@ -25,7 +25,7 @@ jobs:
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          xcode-version: '26.3'
 
       - name: Verify Swift toolchain and run tests
         run: |
@@ -40,77 +40,17 @@ jobs:
           fi
           xcrun swift test
 
-      - name: Prepare release metadata
-        shell: /bin/zsh {0}
+      # Ad-hoc packages are for isolated QA only. Never replace an existing release.
+      - name: Build and verify candidate disks
         run: |
           set -euo pipefail
+          zsh scripts/build_release_dmg.sh "$GITHUB_REF_NAME"
+          zsh scripts/verify_release.sh "$GITHUB_REF_NAME" local
 
-          TAG_NAME="${GITHUB_REF_NAME}"
-          NOTES_FILE="docs/releases/${TAG_NAME}.md"
-
-          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
-          echo "RELEASE_TITLE=ClipFlow ${TAG_NAME}" >> "$GITHUB_ENV"
-
-          if [[ -f "$NOTES_FILE" ]]; then
-            echo "RELEASE_NOTES_FILE=${NOTES_FILE}" >> "$GITHUB_ENV"
-            echo "HAS_CUSTOM_NOTES=true" >> "$GITHUB_ENV"
-          else
-            echo "HAS_CUSTOM_NOTES=false" >> "$GITHUB_ENV"
-          fi
-
-      - name: Build app and DMGs (arm64 / x86_64 / universal)
-        shell: /bin/zsh {0}
-        run: zsh scripts/build_release_dmg.sh "${TAG_NAME}"
-
-      - name: Ensure GitHub CLI is available
-        shell: /bin/zsh {0}
-        run: |
-          set -euo pipefail
-          if ! command -v gh >/dev/null 2>&1; then
-            brew install gh
-          fi
-
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: /bin/zsh {0}
-        run: |
-          set -euo pipefail
-
-          ARTIFACTS=(
-            "dist/release/ClipFlow-${TAG_NAME}-arm64.dmg"
-            "dist/release/ClipFlow-${TAG_NAME}-arm64.dmg.sha256"
-            "dist/release/ClipFlow-${TAG_NAME}-x86_64.dmg"
-            "dist/release/ClipFlow-${TAG_NAME}-x86_64.dmg.sha256"
-            "dist/release/ClipFlow-${TAG_NAME}-universal.dmg"
-            "dist/release/ClipFlow-${TAG_NAME}-universal.dmg.sha256"
-          )
-
-          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            if [[ "${HAS_CUSTOM_NOTES}" == "true" ]]; then
-              gh release edit "${TAG_NAME}" \
-                --draft=false \
-                --title "${RELEASE_TITLE}" \
-                --notes-file "${RELEASE_NOTES_FILE}"
-            else
-              gh release edit "${TAG_NAME}" --draft=false
-            fi
-
-            gh release upload "${TAG_NAME}" "${ARTIFACTS[@]}" --clobber
-          else
-            COMMON_ARGS=(
-              --verify-tag
-              --draft=false
-              --title "${RELEASE_TITLE}"
-            )
-
-            if [[ "${HAS_CUSTOM_NOTES}" == "true" ]]; then
-              gh release create "${TAG_NAME}" "${ARTIFACTS[@]}" \
-                "${COMMON_ARGS[@]}" \
-                --notes-file "${RELEASE_NOTES_FILE}"
-            else
-              gh release create "${TAG_NAME}" "${ARTIFACTS[@]}" \
-                "${COMMON_ARGS[@]}" \
-                --generate-notes
-            fi
-          fi
+      - name: Store test artifacts only
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipFlow-qa-${{ github.sha }}
+          path: dist/release/*.dmg*
+          if-no-files-found: error
+          retention-days: 7

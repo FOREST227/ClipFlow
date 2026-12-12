@@ -13,6 +13,7 @@ final class ClipFlowStore: ObservableObject {
     @Published var selectedCategory: ClipCategory = .all {
         didSet { ensureSelectionStillValid() }
     }
+    let queryIndex = HistoryQueryIndex()
     let historySelection = HistorySelection()
     let pasteStack = PasteStackState()
     @Published var libraryViewMode: LibraryViewMode {
@@ -25,8 +26,12 @@ final class ClipFlowStore: ObservableObject {
             historySelection.itemID = newValue
         }
     }
+    private(set) var capturePolicyRevision = 0
     @Published var capturePaused: Bool {
-        didSet { defaults.set(capturePaused, forKey: Keys.capturePaused) }
+        didSet {
+            if oldValue != capturePaused { capturePolicyRevision += 1 }
+            defaults.set(capturePaused, forKey: Keys.capturePaused)
+        }
     }
     @Published var appearanceMode: ClipFlowAppearance {
         didSet { defaults.set(appearanceMode.rawValue, forKey: Keys.appearanceMode) }
@@ -48,7 +53,10 @@ final class ClipFlowStore: ObservableObject {
     @Published private(set) var launchAtLoginNotice: String?
     @Published var iCloudSyncEnabled: Bool
     @Published var excludedBundleIDs: [String] {
-        didSet { defaults.set(excludedBundleIDs, forKey: Keys.excludedBundleIDs) }
+        didSet {
+            if oldValue != excludedBundleIDs { capturePolicyRevision += 1 }
+            defaults.set(excludedBundleIDs, forKey: Keys.excludedBundleIDs)
+        }
     }
     @Published var revealedItemIDs: Set<UUID> = []
     @Published var lastCaptureStatus: String = "准备就绪"
@@ -72,7 +80,9 @@ final class ClipFlowStore: ObservableObject {
             itemsRevision += 1
             schedulePersistItems()
             ensureSelectionStillValid()
-            pasteStack.prune(validIDs: Set(items.filter { !$0.isExpired() }.map(\.id)))
+            let live = items.filter { !$0.isExpired() }
+            pasteStack.prune(validIDs: Set(live.map(\.id)))
+            DetailTextPrewarmer.shared.retainVisibleIDs(Set(live.lazy.filter { !$0.isSensitive }.map(\.id)))
             if iCloudSyncEnabled && !isApplyingCloudSnapshot {
                 scheduleICloudSync()
             }
@@ -183,7 +193,7 @@ final class ClipFlowStore: ObservableObject {
 
     func start() {
         schedulePersistItems()
-        prewarmQuickPasteAssets(around: 0, limit: maxItems, in: items)
+        prewarmQuickPasteAssets(limit: 12)
         runStartupPermissionCheck()
         if iCloudSyncEnabled {
             Task { [weak self] in
@@ -289,7 +299,7 @@ final class ClipFlowStore: ObservableObject {
 
         let recentSourceBundleIDs = OTPDetector.recentSourceBundleIDs(in: items)
         let existingIndex = items.firstIndex { !$0.isImage && $0.fullText == text }
-        let existing = existingIndex.map { items.remove(at: $0) }
+        let existing = existingIndex.map { items[$0] }
         let item = ClipboardClassifier.makeItem(
             text: text,
             sourceApp: sourceApp,
@@ -300,13 +310,7 @@ final class ClipFlowStore: ObservableObject {
             richContent: richContent
         ).applyingExpirationPolicy(enabled: sensitiveAutoExpireEnabled)
 
-        items.insert(item, at: 0)
-        trimItemsToLimit()
-        if pasteStack.autoCollectEnabled {
-            pasteStack.enqueue(item.id)
-        }
-
-        selectedItemID = selectedItemID ?? item.id
+        publishCapture(item, replacing: existingIndex)
         lastCaptureStatus = "已从 \(sourceApp) 捕获新内容"
         // Pre-render Code, Markdown, and Tables off the main thread immediately on capture!
         DetailTextPrewarmer.shared.prewarm(items: [item], store: self, priority: .userInitiated)
@@ -329,7 +333,7 @@ final class ClipFlowStore: ObservableObject {
 
         let signature = precomputedSignature ?? ClipboardImageEncoder.signature(for: imageData)
         let existingIndex = items.firstIndex { $0.imageSignature == signature }
-        let existing = existingIndex.map { items.remove(at: $0) }
+        let existing = existingIndex.map { items[$0] }
         let itemID = existing?.id ?? UUID()
         let imageFilename = "\(itemID.uuidString).png"
         let imageURL = imagesDirectoryURL.appendingPathComponent(imageFilename)
@@ -337,9 +341,6 @@ final class ClipFlowStore: ObservableObject {
         do {
             try imageData.write(to: imageURL, options: [.atomic])
         } catch {
-            if let existing {
-                items.insert(existing, at: 0)
-            }
             lastCaptureStatus = "保存图片失败"
             return
         }
@@ -359,15 +360,33 @@ final class ClipFlowStore: ObservableObject {
             existingItem: existing
         ).applyingExpirationPolicy(enabled: sensitiveAutoExpireEnabled)
 
-        items.insert(item, at: 0)
-        trimItemsToLimit()
+        publishCapture(item, replacing: existingIndex)
+        lastCaptureStatus = "已从 \(sourceApp) 捕获图片"
+        prewarmQuickPasteAssets(limit: 6)
+    }
+
+    private func publishCapture(_ item: ClipboardItem, replacing index: Int?) {
+        if let index {
+            let previous = items[index]
+            if item.isSensitive {
+                revealedItemIDs.remove(item.id)
+                if isEligibleForICloudSync(previous) {
+                    rememberCloudDeletion(for: [previous])
+                }
+            }
+            // Publish the final order once. The items observer prunes the paste queue.
+            var updated = items
+            updated.remove(at: index)
+            updated.insert(item, at: 0)
+            items = updated
+        } else {
+            items.insert(item, at: 0)
+            trimItemsToLimit()
+        }
         if pasteStack.autoCollectEnabled {
             pasteStack.enqueue(item.id)
         }
-
         selectedItemID = selectedItemID ?? item.id
-        lastCaptureStatus = "已从 \(sourceApp) 捕获图片"
-        prewarmQuickPasteAssets(limit: 6)
     }
 
     /// Saved exclusions plus every password-manager id, so an older saved list still skips those apps.

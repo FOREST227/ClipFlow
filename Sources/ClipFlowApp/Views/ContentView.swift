@@ -133,24 +133,7 @@ struct ContentView: View {
                 }
 
                 if showsPermissionOverlay, let permissionReport = store.startupPermissionReport {
-                    StartupPermissionOverlay(
-                        report: permissionReport,
-                        palette: palette,
-                        onDismiss: {
-                            withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
-                                store.dismissStartupPermissionReport()
-                            }
-                        },
-                        onRefresh: {
-                            store.rerunPermissionCheck()
-                        },
-                        onRequestAccessibility: {
-                            store.requestAccessibilityPermissionPrompt()
-                        },
-                        onOpenAccessibilitySettings: {
-                            _ = AccessibilityTrust.openSystemSettings()
-                        }
-                    )
+                    StartupPermissionOverlay(store: store, report: permissionReport, palette: palette)
                     .frame(width: min(560, proxy.size.width - 48))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                     .padding(.horizontal, 24)

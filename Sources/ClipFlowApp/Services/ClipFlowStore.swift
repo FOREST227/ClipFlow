@@ -59,10 +59,80 @@ final class ClipFlowStore: ObservableObject {
         }
     }
     @Published var revealedItemIDs: Set<UUID> = []
+    @Published private(set) var unlockingItemID: UUID?
+    private(set) var pendingReveal: Task<Void, Never>?
+    // Session only: never encode diagnostic state into the record or sync it.
+    private var revealIssues: [UUID: RevealIssue] = [:]
+
+    func revealFailureMessage(for id: UUID) -> String {
+        revealIssues[id]?.message ?? SensitivePayloadStore.unreadableStatus
+    }
+
+    // No waiting list: while the system dialog is open, taps cannot schedule a second prompt.
+    func isLegacyLocked(_ item: ClipboardItem) -> Bool {
+        guard item.needsExplicitReveal, let account = item.secretPayloadRef, let vault else { return false }
+        return vault.requiresLegacyImport(account)
+    }
+
+    func requestReveal(_ locked: ClipboardItem, importLegacy: Bool = false) {
+        guard unlockingItemID == nil, permissionBusy == nil, locked.needsExplicitReveal,
+              let account = locked.secretPayloadRef, !locked.isExpired() else { return }
+        if isLegacyLocked(locked) && !importLegacy {
+            lastCaptureStatus = "旧记录需单独授权，请右键选择「导入这条旧记录」"
+            return
+        }
+        if let vault, !vault.ready {
+            lastCaptureStatus = "请在「设置 → 隐私 → 权限中心」解锁私密库"
+            rerunPermissionCheck()
+            return
+        }
+        unlockingItemID = locked.id
+        lastCaptureStatus = "正在读取所选记录"
+        pendingReveal = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.unlockingItemID = nil
+                self.pendingReveal = nil
+            }
+            guard self.item(withID: locked.id) == locked else { return }
+            let result = await RevealIssue.read(account: account, from: self.payloadRepository)
+            guard let index = self.items.firstIndex(where: { $0.id == locked.id }),
+                  self.items[index] == locked, !locked.isExpired() else { return }
+            switch result {
+            case .failure(let issue):
+                self.revealIssues[locked.id] = issue
+                self.items[index].secretPayloadUnavailable = true
+                self.lastCaptureStatus = issue.message
+                return
+            case .success(let payload):
+                self.revealIssues.removeValue(forKey: locked.id)
+                do { try self.vault?.cacheLegacyIfNeeded(payload, account: account) }
+                catch { self.vaultNotice = "本次可查看，但未成功转存。原记录已保留。" }
+                self.items[index] = SensitivePayloadStore.revealed(
+                    locked, payload: payload, digests: self.payloadDigests
+                )
+            }
+            self.revealedItemIDs.insert(locked.id)
+            self.lastCaptureStatus = "已显示所选记录"
+        }
+    }
     @Published var lastCaptureStatus: String = "准备就绪"
     @Published var iCloudSyncPhase: ClipFlowCloudSyncPhase = .disabled
     @Published var iCloudLastSyncedAt: Date?
     @Published var startupPermissionReport: ClipFlowPermissionReport?
+    @Published var permissionBusy: PermissionFeature?
+    @Published var vaultNotice: String?
+    var vaultTask: Task<Void, Never>?
+    var automationTask: Task<Void, Never>?
+    var excelAuthorization: OSStatus?
+    var requestedAccessibility: Bool { defaults.bool(forKey: Keys.requestedAccessibility) }
+    var documentsAuthorized: Bool?
+    var vault: PrivateHistoryVault? { payloadRepository as? PrivateHistoryVault }
+    var initialSetupPending: Bool { !defaults.bool(forKey: Keys.permissionSetupComplete) }
+    var vaultConfigured: Bool { defaults.bool(forKey: Keys.vaultConfigured) }
+    var transientPrivateIDs: Set<UUID> = []
+    let permissionDocumentsRoot: URL?
+
     /// Nil until the silent launch check. False means auto-paste must copy instead.
     @Published private(set) var accessibilityTrusted: Bool?
     @Published private(set) var quickPasteShortcut: ClipFlowShortcut
@@ -81,6 +151,11 @@ final class ClipFlowStore: ObservableObject {
             schedulePersistItems()
             ensureSelectionStillValid()
             let live = items.filter { !$0.isExpired() }
+            if !transientPrivateIDs.isEmpty { transientPrivateIDs.formIntersection(live.map(\.id)) }
+            if !revealIssues.isEmpty {
+                let failedIDs = Set(live.lazy.filter { $0.secretPayloadUnavailable == true }.map(\.id))
+                revealIssues = revealIssues.filter { failedIDs.contains($0.key) }
+            }
             pasteStack.prune(validIDs: Set(live.map(\.id)))
             DetailTextPrewarmer.shared.retainVisibleIDs(Set(live.lazy.filter { !$0.isSensitive }.map(\.id)))
             if iCloudSyncEnabled && !isApplyingCloudSnapshot {
@@ -147,11 +222,11 @@ final class ClipFlowStore: ObservableObject {
         storageDirectory: URL? = nil,
         defaults: UserDefaults = .standard,
         syncDirectory: URL? = nil,
-        payloadRepository: SensitivePayloadRepository = SensitivePayloadKeychain(),
+        payloadRepository: SensitivePayloadRepository? = nil,
         accessibility: any AccessibilityTrustChecking = AccessibilityTrust.system
     ) {
         self.defaults = defaults
-        self.payloadRepository = payloadRepository
+        self.permissionDocumentsRoot = syncDirectory
         self.accessibility = accessibility
         appearanceMode = ClipFlowAppearance.load(from: defaults)
         libraryViewMode = defaults.string(forKey: Keys.libraryViewMode).flatMap(LibraryViewMode.init(rawValue:)) ?? .deck
@@ -159,6 +234,8 @@ final class ClipFlowStore: ObservableObject {
         let appSupport = storageDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("ClipFlow", isDirectory: true) ?? URL(fileURLWithPath: NSTemporaryDirectory())
 
+        self.payloadRepository = payloadRepository ?? PrivateHistoryVault(
+            directory: appSupport.appendingPathComponent("PrivateHistory-v1", isDirectory: true))
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         historyURL = appSupport.appendingPathComponent("history.json")
         historyWriter = HistoryFileWriter(url: historyURL)
@@ -195,6 +272,7 @@ final class ClipFlowStore: ObservableObject {
         schedulePersistItems()
         prewarmQuickPasteAssets(limit: 12)
         runStartupPermissionCheck()
+        if vaultConfigured { openPrivateHistory(interactive: false) }
         if iCloudSyncEnabled {
             Task { [weak self] in
                 self?.enableICloudSyncIfPossible(announceResult: false)
@@ -300,18 +378,27 @@ final class ClipFlowStore: ObservableObject {
         let recentSourceBundleIDs = OTPDetector.recentSourceBundleIDs(in: items)
         let existingIndex = items.firstIndex { !$0.isImage && $0.fullText == text }
         let existing = existingIndex.map { items[$0] }
-        let item = ClipboardClassifier.makeItem(
+        var item = ClipboardClassifier.makeItem(
             text: text,
             sourceApp: sourceApp,
             sourceBundleID: sourceBundleID,
             autoProtectSecrets: autoProtectSecrets,
             existingItem: existing,
             recentSourceBundleIDs: recentSourceBundleIDs,
-            richContent: richContent
+            richContent: richContent,
+            hasLockedCode: items.contains { $0.needsExplicitReveal && $0.labels.contains("验证码") }
         ).applyingExpirationPolicy(enabled: sensitiveAutoExpireEnabled)
 
+        if let vault, item.isSensitive && item.secretPayloadRef == nil {
+            item.secretPayloadRef = PrivateHistoryVault.prefix + item.id.uuidString
+            if !vault.ready { transientPrivateIDs.insert(item.id) }
+        }
         publishCapture(item, replacing: existingIndex)
-        lastCaptureStatus = "已从 \(sourceApp) 捕获新内容"
+        if transientPrivateIDs.contains(item.id) {
+            lastCaptureStatus = "私密库未启用或尚未解锁，这条内容仅暂存于内存"
+        } else if lastCaptureStatus != SensitivePayloadStore.keychainWriteFailure {
+            lastCaptureStatus = "已从 \(sourceApp) 捕获新内容"
+        }
         // Pre-render Code, Markdown, and Tables off the main thread immediately on capture!
         DetailTextPrewarmer.shared.prewarm(items: [item], store: self, priority: .userInitiated)
     }
@@ -450,6 +537,7 @@ final class ClipFlowStore: ObservableObject {
     }
 
     func dismissStartupPermissionReport() {
+        defaults.set(true, forKey: Keys.permissionSetupComplete)
         startupPermissionReport = nil
     }
 
@@ -457,7 +545,7 @@ final class ClipFlowStore: ObservableObject {
         refreshPermissionReport(showEvenIfHealthy: true)
     }
 
-    /// `prompt` is true only for an explicit request or an auto-paste attempt.
+    /// Only an explicit Permission Center action may ask macOS to show authorization UI.
     @discardableResult
     func isAccessibilityTrusted(prompt: Bool) -> Bool {
         let trusted = accessibility.isTrusted(prompt: prompt)
@@ -466,6 +554,8 @@ final class ClipFlowStore: ObservableObject {
     }
 
     func requestAccessibilityPermissionPrompt() {
+        guard accessibilityTrusted != true else { return }
+        defaults.set(true, forKey: Keys.requestedAccessibility)
         _ = isAccessibilityTrusted(prompt: true)
         refreshPermissionReport(showEvenIfHealthy: true)
     }
@@ -474,18 +564,7 @@ final class ClipFlowStore: ObservableObject {
     func notePasteBlockedByAccessibility() {
         accessibilityTrusted = false
         lastCaptureStatus = "已复制回剪贴板。请在“系统设置 → 隐私与安全性 → 辅助功能”中允许 ClipFlow，或在目标输入框手动粘贴。"
-        startupPermissionReport = ClipFlowPermissionReport(
-            title: "自动粘贴需要辅助功能",
-            message: "这次没有自动粘贴。内容已放回剪贴板，可在目标输入框按 ⌘V 手动粘贴。允许 ClipFlow 使用辅助功能后，再次选择条目即可自动粘贴。",
-            items: [
-                ClipFlowPermissionItem(
-                    title: "辅助功能",
-                    detail: "打开“系统设置 → 隐私与安全性 → 辅助功能”，打开 ClipFlow 的开关。启动时只做静默检查；系统授权提示会在你使用自动粘贴时出现。",
-                    icon: "figure.wave.circle",
-                    status: .needsAttention
-                )
-            ]
-        )
+        if startupPermissionReport != nil { rebuildPermissionCenter() }
     }
 
     func purgeExpired(at now: Date = Date()) {
@@ -529,6 +608,9 @@ final class ClipFlowStore: ObservableObject {
     }
 
     enum Keys {
+        static let requestedAccessibility = "permissions.accessibility.requested"
+        static let permissionSetupComplete = "permissions.setup.v1.completed"
+        static let vaultConfigured = "privateHistory.v1.enabled"
         static let appearanceMode = "appearanceMode"
         static let libraryViewMode = "libraryViewMode"
         static let capturePaused = "capturePaused"

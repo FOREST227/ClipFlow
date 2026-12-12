@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import os
+import LocalAuthentication
 import Security
 
 struct SensitivePayload: Codable, Equatable, Sendable {
@@ -17,7 +17,14 @@ struct SensitivePayload: Codable, Equatable, Sendable {
 protocol SensitivePayloadRepository: AnyObject {
     func save(_ payload: SensitivePayload, account: String) throws
     func load(account: String) throws -> SensitivePayload?
+    @MainActor func readForReveal(account: String) async throws -> SensitivePayload?
     func delete(account: String)
+}
+
+extension SensitivePayloadRepository {
+    @MainActor func readForReveal(account: String) async throws -> SensitivePayload? {
+        try load(account: account)
+    }
 }
 
 /// Remembers the fingerprint of each secret already stored, so a later history save can skip the Keychain.
@@ -59,6 +66,54 @@ final class SensitivePayloadDigest {
     }
 }
 
+/// Safe to display. Do not retain system errors, account names or payload bytes.
+enum RevealIssue: Error, Equatable {
+    case keychain(OSStatus)
+    case invalidData
+    case empty
+    case unknown
+
+    var message: String {
+        switch self {
+        case .invalidData: return "已读取钥匙串项，但内容格式无法解析"
+        case .empty: return "已读取钥匙串项，但内容为空"
+        case .unknown: return SensitivePayloadStore.unreadableStatus
+        case .keychain(let status):
+            let description: String
+            switch status {
+            case errSecItemNotFound: description = "未找到此记录对应的钥匙串项"
+            case errSecInteractionNotAllowed, errSecInteractionRequired:
+                description = "系统暂不允许授权交互，请解锁 Mac 后重试"
+            case errSecAuthFailed: description = "钥匙串授权未通过"
+            case errSecUserCanceled: description = "已取消本次授权"
+            case errSecNotAvailable: description = "钥匙串暂不可用"
+            case errSecMissingEntitlement: description = "应用缺少所需的钥匙串权限"
+            case errSecDecode: description = "系统无法解码此钥匙串项"
+            default: description = "钥匙串读取失败"
+            }
+            return "\(description)（\(status)）"
+        }
+    }
+
+    @MainActor
+    static func read(account: String, from repository: SensitivePayloadRepository)
+        async -> Result<SensitivePayload, RevealIssue> {
+        do {
+            guard let payload = try await repository.readForReveal(account: account) else {
+                return .failure(.keychain(errSecItemNotFound))
+            }
+            guard !payload.fullText.isEmpty || !payload.snippet.isEmpty else { return .failure(.empty) }
+            return .success(payload)
+        } catch let error as SensitivePayloadKeychain.KeychainError {
+            return .failure(.keychain(error.status))
+        } catch is DecodingError {
+            return .failure(.invalidData)
+        } catch {
+            return .failure(.unknown)
+        }
+    }
+}
+
 /// Keeps sensitive clipboard text, and any RTF, HTML, or file URLs captured with it, out of `history.json` and the synced document.
 final class SensitivePayloadStore {
     struct MaterializedItem {
@@ -70,7 +125,7 @@ final class SensitivePayloadStore {
     static let keychainWriteFailure = "敏感内容未能写入钥匙串"
     static let encodingFailure = "历史记录编码失败"
 
-    private static let log = Logger(subsystem: "ClipFlow", category: "SensitivePayload")
+    static let lockedStatus = "已锁定，点眼睛显示此条内容"
 
     private init() {}
 
@@ -126,20 +181,26 @@ final class SensitivePayloadStore {
             return MaterializedItem(item: memory, rewrotePlaintext: true)
         }
 
-        var memory = item
-        memory.secretPayloadRef = account
-        do {
-            if let payload = try repository.load(account: account) {
-                apply(payload, to: &memory)
-                memory.secretPayloadUnavailable = nil
-                digests.remember(payload, account: account)
-            } else {
-                markUnreadable(&memory, account: account, reason: "missing")
-            }
-        } catch {
-            markUnreadable(&memory, account: account, reason: String(describing: error))
+        // Keep the reference; an automatic history pass must never request Keychain UI.
+        var locked = item
+        locked.secretPayloadRef = account
+        locked.secretPayloadUnavailable = nil
+        clearRepresentations(&locked)
+        return MaterializedItem(item: locked, rewrotePlaintext: false)
+    }
+
+    static func revealed(_ item: ClipboardItem, payload: SensitivePayload?,
+                         digests: SensitivePayloadDigest) -> ClipboardItem {
+        var result = item
+        guard let account = item.secretPayloadRef, let payload,
+              !payload.fullText.isEmpty || !payload.snippet.isEmpty else {
+            result.secretPayloadUnavailable = true
+            return result
         }
-        return MaterializedItem(item: memory, rewrotePlaintext: false)
+        apply(payload, to: &result)
+        result.secretPayloadUnavailable = nil
+        digests.remember(payload, account: account)
+        return result
     }
 
     static func redactedForDisk(
@@ -220,17 +281,15 @@ final class SensitivePayloadStore {
         guard let data, !data.isEmpty else { return nil }
         return data
     }
-
-    private static func markUnreadable(_ item: inout ClipboardItem, account: String, reason: String) {
-        item.fullText = ""
-        item.snippet = ""
-        clearRepresentations(&item)
-        item.secretPayloadUnavailable = true
-        log.error("Unable to read sensitive payload \(account, privacy: .public): \(reason, privacy: .public)")
-    }
 }
 
-final class SensitivePayloadKeychain: SensitivePayloadRepository {
+final class SensitivePayloadKeychain: SensitivePayloadRepository, Sendable {
+    @MainActor func readForReveal(account: String) async throws -> SensitivePayload? {
+        try await Task.detached(priority: .userInitiated) { [self] in
+            try load(account: account)
+        }.value
+    }
+
     struct KeychainError: Error {
         var status: OSStatus
     }
@@ -239,7 +298,7 @@ final class SensitivePayloadKeychain: SensitivePayloadRepository {
 
     func save(_ payload: SensitivePayload, account: String) throws {
         let data = try JSONEncoder().encode(payload)
-        let query = Self.query(account: account)
+        let query = Self.backgroundQuery(account: account)
         let updateStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if updateStatus == errSecSuccess { return }
         if updateStatus != errSecItemNotFound {
@@ -261,14 +320,24 @@ final class SensitivePayloadKeychain: SensitivePayloadRepository {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw KeychainError(status: status)
-        }
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
+        guard let data = result as? Data else { throw DecodingError.dataCorrupted(
+            .init(codingPath: [], debugDescription: "Unexpected Keychain result type")
+        ) }
         return try JSONDecoder().decode(SensitivePayload.self, from: data)
     }
 
     func delete(account: String) {
-        SecItemDelete(Self.query(account: account) as CFDictionary)
+        SecItemDelete(Self.backgroundQuery(account: account) as CFDictionary)
+    }
+
+    // Saving and expiring rows are not a user request to authenticate.
+    private static func backgroundQuery(account: String) -> [String: Any] {
+        var attributes = query(account: account)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        attributes[kSecUseAuthenticationContext as String] = context
+        return attributes
     }
 
     private static func query(account: String) -> [String: Any] {

@@ -61,12 +61,22 @@ final class ClipboardMonitor {
             lastPurgeAt = current
         }
 
-        if store.capturePaused {
+        if store.capturePaused || (store.initialSetupPending && store.startupPermissionReport != nil) {
             lastChangeCount = changeCount
             return
         }
 
         guard changed else { return }
+        // Do not let the polling loop repeatedly trigger pasteboard permission UI.
+        if #available(macOS 15.4, *), pasteboard === NSPasteboard.general {
+            switch pasteboard.accessBehavior {
+            case .ask, .alwaysDeny:
+                lastChangeCount = changeCount
+                store.lastCaptureStatus = "请在系统设置中检查剪贴板访问权限"
+                return
+            default: break
+            }
+        }
 
         let sourceBundleID = sourceApplication?.bundleIdentifier
         if (sourceBundleID != nil && sourceBundleID == Bundle.main.bundleIdentifier) || store.isExcluded(bundleID: sourceBundleID) {

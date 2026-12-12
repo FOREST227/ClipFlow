@@ -48,7 +48,7 @@ final class RecaptureProtectionTests: XCTestCase {
         }
     }
 
-    func testRevealedRecordRemasksAndRedactsNewRepresentationsAcrossRestart() throws {
+    func testRevealedRecordRemasksAndRedactsNewRepresentationsAcrossRestart() async throws {
         var old = sample()
         old.createdAt = Date().addingTimeInterval(-180)
         old.capturedAt = old.createdAt
@@ -87,6 +87,8 @@ final class RecaptureProtectionTests: XCTestCase {
         XCTAssertNil(disk.extraTypes)
         let reloaded = ClipFlowStore(storageDirectory: store.historyURL.deletingLastPathComponent(),
                                      defaults: store.defaults, payloadRepository: store.payloadRepository)
+        reloaded.toggleReveal(old.id)
+        await reloaded.pendingReveal?.value
         let restored = try XCTUnwrap(reloaded.item(withID: old.id))
         XCTAssertEqual(restored.fullText, old.fullText)
         XCTAssertEqual(restored.extraTypes, formatted.extraTypes)

@@ -71,7 +71,7 @@ final class SensitiveSearchAndOTPTests: XCTestCase {
         XCTAssertEqual(payloads.loadCount, 0)
     }
 
-    func testSearchDoesNotDecodeKeychainSecrets() throws {
+    func testSearchDoesNotDecodeKeychainSecrets() async throws {
         let (directory, defaults, payloads) = try fixture()
         let secret = "correct-horse-battery-7f3a"
         var item = ClipboardClassifier.makeItem(
@@ -89,6 +89,11 @@ final class SensitiveSearchAndOTPTests: XCTestCase {
         try JSONEncoder().encode([item]).write(to: directory.appendingPathComponent("history.json"))
 
         let store = makeStore(in: directory, defaults: defaults, payloads: payloads)
+        XCTAssertEqual(payloads.loadCount, 0)
+        XCTAssertTrue(store.hudItems(matching: "battery").isEmpty)
+        XCTAssertEqual(payloads.loadCount, 0)
+        store.toggleReveal(item.id)
+        await store.pendingReveal?.value
         let restored = try XCTUnwrap(store.items.first)
         XCTAssertEqual(restored.fullText, secret)
         XCTAssertEqual(payloads.loadCount, 1)

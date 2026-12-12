@@ -69,7 +69,7 @@ final class OTPDetector {
         "一次性密码"
     ]
 
-    private static func isStandaloneCode(_ lowered: String) -> Bool {
+    static func isStandaloneCode(_ lowered: String) -> Bool {
         lowered.range(of: #"^\d{4,8}$"#, options: .regularExpression) != nil
     }
 

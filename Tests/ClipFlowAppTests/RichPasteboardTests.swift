@@ -57,7 +57,7 @@ final class RichPasteboardTests: XCTestCase {
         XCTAssertFalse(NSFontManager.shared.traits(of: prefixFont).contains(.boldFontMask), file: file, line: line)
     }
 
-    func testRTFRoundTripPreservesFormatting() throws {
+    func testRTFRoundTripPreservesFormatting() async throws {
         let (directory, defaults, payloads) = try fixture()
         let plain = "Hello bold"
         let rtf = try boldRTF(plain: plain, boldWord: "bold")
@@ -70,7 +70,7 @@ final class RichPasteboardTests: XCTestCase {
         XCTAssertTrue(source.writeObjects([item]))
         monitor.poll(sourceApplication: nil)
 
-        let (restoredItem, destination) = try reload(store, directory: directory, defaults: defaults, payloads: payloads)
+        let (restoredItem, destination) = try await reload(store, directory: directory, defaults: defaults, payloads: payloads)
         XCTAssertEqual(restoredItem.fullText, plain)
         XCTAssertEqual(restoredItem.rtfData, rtf)
         XCTAssertNil(restoredItem.htmlData)
@@ -78,7 +78,7 @@ final class RichPasteboardTests: XCTestCase {
         try assertBoldFormatting(on: destination, plain: plain, boldWord: "bold")
     }
 
-    func testHTMLRoundTripPreservesMarkup() throws {
+    func testHTMLRoundTripPreservesMarkup() async throws {
         let (directory, defaults, payloads) = try fixture()
         let html = "<p><em>kept</em> formatting</p>"
         let source = pasteboard()
@@ -90,7 +90,7 @@ final class RichPasteboardTests: XCTestCase {
         XCTAssertTrue(source.writeObjects([item]))
         monitor.poll(sourceApplication: nil)
 
-        let (restoredItem, destination) = try reload(store, directory: directory, defaults: defaults, payloads: payloads)
+        let (restoredItem, destination) = try await reload(store, directory: directory, defaults: defaults, payloads: payloads)
         XCTAssertEqual(restoredItem.fullText, "kept formatting")
         XCTAssertEqual(restoredItem.htmlData, Data(html.utf8))
         XCTAssertNil(restoredItem.rtfData)
@@ -98,7 +98,7 @@ final class RichPasteboardTests: XCTestCase {
         XCTAssertEqual(destination.string(forType: .string), "kept formatting")
     }
 
-    func testMultipleFileURLsRoundTrip() throws {
+    func testMultipleFileURLsRoundTrip() async throws {
         let (directory, defaults, payloads) = try fixture()
         let folder = directory.appendingPathComponent("copied-files")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -114,7 +114,7 @@ final class RichPasteboardTests: XCTestCase {
         XCTAssertTrue(source.writeObjects([first as NSURL, second as NSURL]))
         monitor.poll(sourceApplication: nil)
 
-        let (restoredItem, destination) = try reload(store, directory: directory, defaults: defaults, payloads: payloads)
+        let (restoredItem, destination) = try await reload(store, directory: directory, defaults: defaults, payloads: payloads)
         let expected = [first, second].map(canonicalPath)
         let stored = try XCTUnwrap(restoredItem.fileURLs).compactMap(URL.init(string:)).map(canonicalPath)
         XCTAssertEqual(stored, expected)
@@ -177,7 +177,7 @@ final class RichPasteboardTests: XCTestCase {
         XCTAssertNil(destination.propertyList(forType: ClipboardRepresentations.filenamesType))
     }
 
-    func testSensitiveFormattingStaysOutOfHistoryAndRestoresFromKeychain() throws {
+    func testSensitiveFormattingStaysOutOfHistoryAndRestoresFromKeychain() async throws {
         let (directory, defaults, payloads) = try fixture()
         defaults.set(false, forKey: "sensitiveAutoExpireEnabled")
         let secret = "clip-secret-rtf-77aa"
@@ -203,6 +203,8 @@ final class RichPasteboardTests: XCTestCase {
         XCTAssertNil(storedSecret.fileURLs)
 
         let reloaded = makeStore(in: directory, defaults: defaults, payloads: payloads)
+        reloaded.toggleReveal(storedSecret.id)
+        await reloaded.pendingReveal?.value
         let restoredItem = try XCTUnwrap(reloaded.items.first { $0.privacy == .vault })
         XCTAssertEqual(restoredItem.fullText, "note \(secret)")
         XCTAssertEqual(restoredItem.rtfData, rtf)
@@ -244,10 +246,18 @@ final class RichPasteboardTests: XCTestCase {
         directory: URL,
         defaults: UserDefaults,
         payloads: MemorySensitivePayloadRepository
-    ) throws -> (ClipboardItem, NSPasteboard) {
+    ) async throws -> (ClipboardItem, NSPasteboard) {
         let captured = try XCTUnwrap(store.items.first)
         store.flushPendingPersistenceForTests()
         let reloaded = makeStore(in: directory, defaults: defaults, payloads: payloads)
+        // Temporary file paths can trigger protection. Reopen explicitly before round-tripping.
+        if captured.isSensitive {
+            let locked = try XCTUnwrap(reloaded.item(withID: captured.id))
+            XCTAssertTrue(locked.needsExplicitReveal)
+            XCTAssertNil(locked.fileURLs)
+            reloaded.toggleReveal(captured.id)
+            await reloaded.pendingReveal?.value
+        }
         let item = try XCTUnwrap(reloaded.items.first { $0.id == captured.id })
         let destination = pasteboard()
         XCTAssertTrue(PasteService(store: reloaded).restore(item, to: destination))

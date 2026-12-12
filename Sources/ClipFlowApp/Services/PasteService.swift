@@ -42,8 +42,9 @@ final class PasteService {
             store.lastCaptureStatus = "记录已变化，请重新选择"
             return
         }
-        if item.secretPayloadUnavailable == true {
-            store.lastCaptureStatus = SensitivePayloadStore.unreadableStatus
+        if item.needsExplicitReveal || item.secretPayloadUnavailable == true {
+            store.lastCaptureStatus = item.secretPayloadUnavailable == true
+                ? store.revealFailureMessage(for: item.id) : SensitivePayloadStore.lockedStatus
             return
         }
         if plainText && !PlainTextPaste.canPasteAsPlainText(item) {
@@ -90,7 +91,7 @@ final class PasteService {
         let revision = pasteboard.changeCount
         let target = preferred ?? delivery.defaultTarget()
         // This check can run a nested event loop. A newer action always wins.
-        let trusted = store.isAccessibilityTrusted(prompt: true)
+        let trusted = store.isAccessibilityTrusted(prompt: false)
         guard pending == request else { return }
         guard pasteboard.changeCount == revision else {
             pending = nil
@@ -193,8 +194,9 @@ final class PasteService {
             store.lastCaptureStatus = "内容已过期或已删除"
             return false
         }
-        if item.secretPayloadUnavailable == true {
-            store.lastCaptureStatus = SensitivePayloadStore.unreadableStatus
+        if item.needsExplicitReveal || item.secretPayloadUnavailable == true {
+            store.lastCaptureStatus = item.secretPayloadUnavailable == true
+                ? store.revealFailureMessage(for: item.id) : SensitivePayloadStore.lockedStatus
             return false
         }
         if plainText && !PlainTextPaste.canPasteAsPlainText(item) {
@@ -270,6 +272,7 @@ final class PasteService {
     }
 
     func restore(_ item: ClipboardItem, to pasteboard: NSPasteboard, plainText: Bool = false) -> Bool {
+        guard !item.needsExplicitReveal, item.secretPayloadUnavailable != true else { return false }
         if plainText {
             guard PlainTextPaste.canPasteAsPlainText(item) else { return false }
             return PlainTextPaste.write(item.fullText, to: pasteboard)

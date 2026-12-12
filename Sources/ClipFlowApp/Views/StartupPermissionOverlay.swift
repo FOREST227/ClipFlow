@@ -2,99 +2,100 @@ import SwiftUI
 
 struct StartupPermissionOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var store: ClipFlowStore
     let report: ClipFlowPermissionReport
     let palette: ClipFlowPalette
-    let onDismiss: () -> Void
-    let onRefresh: () -> Void
-    let onRequestAccessibility: () -> Void
-    let onOpenAccessibilitySettings: () -> Void
 
-    private var needsAccessibilitySettings: Bool {
-        report.items.contains { $0.title == "辅助功能" && $0.status == .needsAttention }
-    }
+    private var secondary: Color { ClipFlowPalette.secondaryText(for: colorScheme) }
+    private var accent: Color { FolioTheme.sageAccent(for: colorScheme) }
+    private var busy: Bool { store.permissionBusy != nil || store.unlockingItemID != nil }
 
     var body: some View {
         FrostedPanel(palette: palette) {
-            VStack(alignment: .leading, spacing: ClipFlowLayout.space8) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 10) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
-                                .fill((report.needsAttention ? ClipCategory.protected.tint : ClipCategory.images.tint).opacity(0.16))
-                                .frame(width: 42, height: 42)
-
-                            Image(systemName: report.needsAttention ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(report.needsAttention ? ClipCategory.protected.tint : ClipCategory.images.tint)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(report.title)
-                                .font(.system(size: 18, weight: .semibold))
-                            Text(QuotedCopy.keepingQuotesIntact(report.message))
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 25)).foregroundStyle(accent)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(report.title).font(.system(size: 19, weight: .semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text(report.message).font(.system(size: 12)).foregroundStyle(secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-
-                VStack(spacing: ClipFlowLayout.space8) {
-                    ForEach(report.items) { item in
-                        HStack(alignment: .top, spacing: ClipFlowLayout.space12) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
-                                    .fill(item.status.tint.opacity(0.14))
-                                    .frame(width: 38, height: 38)
-
-                                Image(systemName: item.icon)
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(item.status.tint)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(report.items) { item in
+                            if item.feature == .excel {
+                                Text("可选功能").font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(secondary).padding(.top, 12)
                             }
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(item.title)
-                                        .font(.system(size: 15, weight: .semibold))
-                                    Spacer()
-                                    Text(item.status.label)
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(item.status.tint)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            Capsule(style: .continuous)
-                                                .fill(item.status.tint.opacity(0.14))
-                                        )
-                                }
-
-                                Text(QuotedCopy.keepingQuotesIntact(item.detail))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                            row(item)
+                            if item.feature != .login { Divider().padding(.leading, 44) }
                         }
                     }
+                    .padding(.trailing, 5)
                 }
-
-                VStack(alignment: .leading, spacing: ClipFlowLayout.space8) {
-                    if needsAccessibilitySettings {
-                        Button("打开系统设置", action: onOpenAccessibilitySettings)
-                            .buttonStyle(ClipFlowActionButtonStyle(fill: palette.primaryButtonFill, foreground: .white))
-                            .help("系统设置 → 隐私与安全性 → 辅助功能")
+                .frame(maxHeight: 430)
+                Text("跳过加密时，新私密文本仅暂存于内存。旧记录不会自动读取；如需转存，请右键「导入这条旧记录」，系统可能单独询问。")
+                    .font(.system(size: 11)).foregroundStyle(secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("重新检测") { store.rerunPermissionCheck() }
+                        .buttonStyle(.borderless).disabled(busy)
+                    Spacer()
+                    Button(store.initialSetupPending ? "完成设置" : "完成") {
+                        store.dismissStartupPermissionReport()
                     }
-                    HStack(spacing: ClipFlowLayout.space8) {
-                        if needsAccessibilitySettings {
-                            Button("请求辅助功能权限", action: onRequestAccessibility)
-                                .buttonStyle(ClipFlowActionButtonStyle(fill: palette.secondaryButtonFill))
-                        }
-                        Button("继续使用", action: onDismiss)
-                            .buttonStyle(ClipFlowActionButtonStyle(fill: palette.secondaryButtonFill))
-                        Button("重新检测", action: onRefresh)
-                            .buttonStyle(ClipFlowActionButtonStyle(fill: palette.secondaryButtonFill))
-                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(FolioButtonStyle(prominence: .tonalAccent, height: 32,
+                                                 horizontalPadding: 16, cornerRadius: 9))
+                    .disabled(busy)
                 }
             }
+            .padding(4)
         }
+        .frame(maxWidth: 550, maxHeight: 610)
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private func row(_ item: ClipFlowPermissionItem) -> some View {
+        let active = item.feature == store.permissionBusy && item.feature != nil
+        return HStack(alignment: .center, spacing: 11) {
+            Image(systemName: item.icon)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(accent).frame(width: 33, height: 33)
+                .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title).font(.system(size: 14, weight: .semibold))
+                Text(item.detail).font(.system(size: 12)).foregroundStyle(secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if active {
+                ProgressView().controlSize(.small).frame(width: 80)
+            } else if item.feature == .clipboard && item.status == .granted {
+                Toggle("记录剪贴板", isOn: SharedSettingsCopy.recording(isPaused: $store.capturePaused))
+                    .labelsHidden().toggleStyle(.switch).tint(accent)
+                    .disabled(busy)
+                    .onChangeBackward(of: store.capturePaused) { store.rebuildPermissionCenter() }
+            } else if let title = item.actionTitle, let feature = item.feature {
+                Button(title) { store.requestPermission(feature) }
+                    .buttonStyle(.bordered)
+                    .tint(accent).disabled(busy)
+                    .accessibilityLabel("\(item.title)，\(title)")
+                    .frame(minWidth: 80)
+            } else {
+                Label(item.status == .granted ? "已启用" : item.status.label,
+                      systemImage: item.status == .granted ? "checkmark.circle.fill" : "info.circle")
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(accent)
+                    .frame(minWidth: 80)
+            }
+        }
+        .padding(.vertical, 9)
+        .accessibilityElement(children: .contain)
     }
 }

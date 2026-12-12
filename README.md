@@ -4,8 +4,8 @@
   <p><strong>温润陶纸叠卡匣 · 复制过的内容，随时找回。</strong></p>
   <p>原生 macOS 剪贴板与灵感归档工具，融合陶纸活页叠卡盒、120Hz 物理动效、扇形快捷粘贴、表格网格与常用片段。</p>
   <p>
-    <a href="https://github.com/FOREST227/ClipFlow/releases/latest">下载最新版</a>
-    · <a href="docs/releases/v0.3.4.md">v0.3.4 更新说明</a>
+    <a href="https://github.com/FOREST227/ClipFlow/releases/latest">下载公开发行版</a>
+    · <a href="docs/releases/v0.5.0.md">v0.5.0 更新说明</a>
     · <a href="https://github.com/FOREST227/ClipFlow/issues">反馈问题</a>
   </p>
   <p>macOS 12+ · Apple 芯片 / Intel / 通用版本 · 中文界面 · 本地优先存储</p>
@@ -31,7 +31,7 @@
 
 ## 界面一览
 
-以下截图均由当前版本真实应用视图与演示数据直接渲染生成，不包含任何个人剪贴历史。
+以下截图由对应版本的应用视图与演示数据渲染生成，不包含任何个人剪贴历史。
 
 ### 5 卡扇形悬浮轮播与菜单栏
 
@@ -78,7 +78,9 @@
 
 ## 下载与安装
 
-前往 **[最新版本](https://github.com/FOREST227/ClipFlow/releases/latest)**，展开 **Assets** 下载 `.dmg`：
+v0.5.0 测试包见 [GitHub Actions](https://github.com/FOREST227/ClipFlow/actions/workflows/release.yml) 中对应标签的构建产物。下表为公开发行版下载，不是测试包。
+
+前往 **[最新公开发行版](https://github.com/FOREST227/ClipFlow/releases/latest)**，展开 **Assets** 下载 `.dmg`：
 
 | 你的 Mac | 安装包 |
 | --- | --- |

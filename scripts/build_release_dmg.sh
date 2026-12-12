@@ -6,8 +6,8 @@ set -euo pipefail
 # build_release_dmg.sh — Build arm64, x86_64, and universal DMGs.
 #
 # Usage:
-#   ./scripts/build_release_dmg.sh v0.4.0
-#   ./scripts/build_release_dmg.sh            # uses CLIPFLOW_VERSION or v0.4.0
+#   ./scripts/build_release_dmg.sh v0.5.0
+#   ./scripts/build_release_dmg.sh            # uses CLIPFLOW_VERSION or v0.5.0
 #
 # Produces:
 #   dist/release/ClipFlow-<tag>-arm64.dmg
@@ -22,10 +22,10 @@ RELEASE_DIR="$DIST_DIR/release"
 APP_NAME="ClipFlow"
 PRODUCT_NAME="ClipFlowApp"
 
-RAW_VERSION="${1:-${CLIPFLOW_VERSION:-v0.4.0}}"
+RAW_VERSION="${1:-${CLIPFLOW_VERSION:-v0.5.0}}"
 TAG_NAME="${RAW_VERSION#refs/tags/}"
 BUNDLE_VERSION="${TAG_NAME#v}"
-BUILD_NUMBER="${CLIPFLOW_BUILD_NUMBER:-38}"
+BUILD_NUMBER="${CLIPFLOW_BUILD_NUMBER:-41}"
 
 if [[ ! "$TAG_NAME" =~ '^v[0-9]+[.][0-9]+[.][0-9]+$' ]]; then
   echo "Expected a vX.Y.Z version tag." >&2

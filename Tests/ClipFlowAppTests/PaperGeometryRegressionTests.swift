@@ -18,8 +18,10 @@ final class PaperGeometryRegressionTests: XCTestCase {
             view.targets = [CarouselHitTarget(id: id, delta: delta)]
             let visual = try XCTUnwrap(view.cardRectInWindow(for: id))
             let scale = QuickPasteFanDeckView.interpolatedScale(focusDist: abs(delta))
-            let angle = QuickPasteFanDeckView.interpolatedAngle(focusDelta: delta) * .pi / 180
-            let width = scale * (view.cardWidth * abs(cos(angle)) + view.cardHeight * abs(sin(angle)))
+            let angle = CGFloat(QuickPasteFanDeckView.interpolatedAngle(focusDelta: delta)) * CGFloat.pi / 180
+            let projectedWidth = view.cardWidth * abs(cos(angle))
+            let projectedHeight = view.cardHeight * abs(sin(angle))
+            let width = scale * (projectedWidth + projectedHeight)
             XCTAssertEqual(visual.width, width, accuracy: 0.01)
             let x = frame.width / 2 + QuickPasteFanDeckView.interpolatedX(
                 slotDelta: delta, inner: view.innerOffset, outer: view.outerOffset)

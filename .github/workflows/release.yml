@@ -26,10 +26,21 @@ jobs:
       - name: Validate version
         run: |
           [[ "$GITHUB_REF_NAME" =~ '^v[0-9]+[.][0-9]+[.][0-9]+$' ]] || exit 2
-          echo "CLIPFLOW_BUILD_NUMBER=$((45 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
 
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve build number from release tag
+        run: |
+          set -euo pipefail
+          source scripts/version.sh
+          latest=$(git tag --sort=-version:refname | awk '/^v[0-9]+[.][0-9]+[.][0-9]+$/ && !seen++ {print}')
+          [[ "$GITHUB_REF_NAME" == "$latest" ]] || { echo "Refusing older tag; newest is $latest"; exit 1; }
+          number=$(clipflow_build_number "${GITHUB_REF_NAME#v}")
+          echo "CLIPFLOW_BUILD_NUMBER=$number" >> "$GITHUB_ENV"
+          echo "$GITHUB_REF_NAME · Build $number" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1

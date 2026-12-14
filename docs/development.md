@@ -74,7 +74,7 @@ swift test --filter DocumentationScreenshotTests
 
 ## 本地质量门禁与正式分发边界
 
-CI 对照已验证的 Xcode 26.3 和最新稳定版。推送 vX.Y.Z 标签后，macOS 任务运行测试并验证 arm64、x86_64、universal 三种镜像。独立发布任务复核 SHA-256，创建 GitHub Release 或补齐缺失的附件，不覆盖同名文件。发布包使用临时签名，未经 Apple 公证；发布说明须标明。版本取自标签，构建号为 45 加工作流运行序号。
+CI 对照已验证的 Xcode 26.3 和最新稳定版。推送 vX.Y.Z 标签后，macOS 任务运行测试并验证 arm64、x86_64、universal 三种镜像。独立发布任务复核 SHA-256，创建 GitHub Release 或补齐缺失的附件，不覆盖同名文件。发布包使用临时签名，未经 Apple 公证；发布说明须标明。版本取自标签，构建号由 scripts/version.sh 统一计算。以 0.5.0 本机最高 Build 45 为基准，公式为 45 + major × 10000 + (minor − 5) × 100 + patch。次版本和补丁各限 0–99，超界拒绝打包。同版本重跑不变，跨次版本或主版本允许跳号。原 v0.5.1 发布包为 41，新脚本重建为 46，v0.5.2 为 47。本地默认读取当前提交可达的最高版本标签；无标签的源码包应显式传入 CLIPFLOW_VERSION。
 
 在一次性副本根目录运行以下命令。不要设置真实 Excel 或截图开关。基准仅在测试进程内构造窗口和合成历史；布局耗时不等于硬件热键到光子延迟。
 
@@ -83,8 +83,8 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 unset CLIPFLOW_LIVE_EXCEL
 xcrun swift test -j 4
 CLIPFLOW_BENCHMARK=1 xcrun swift test -j 4 -c release --filter 'IsolationBenchmarkTests|AttachmentShadowTests'
-CLIPFLOW_ADHOC_SIGN=1 CLIPFLOW_BUILD_NUMBER=38 zsh scripts/build_release_dmg.sh v0.4.0
-zsh scripts/verify_release.sh v0.4.0 local
+CLIPFLOW_ADHOC_SIGN=1 zsh scripts/build_release_dmg.sh v0.5.2
+zsh scripts/verify_release.sh v0.5.2 local
 ~~~
 
 验证脚本只读挂载刚生成的镜像，并核对摘要、签名、版本、架构和打包前后可执行文件。local 通过不代表 Developer ID、公证、系统安装、升级权限或真机通过。CLIPFLOW_DISTRIBUTION=1 为单独的正式签名选项，不能与临时签名同时使用。仅在另获签名和外发授权后才可用独立的 Developer ID 发行身份制作正式包、提交公证并装订。装订会改变镜像字节，须重新生成校验文件，执行同一脚本的 distribution 模式并核实拟发布包 SHA-256。

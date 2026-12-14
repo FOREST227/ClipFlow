@@ -6,6 +6,8 @@ tag="$1"
 mode="$2"
 [[ "$tag" =~ '^v[0-9]+[.][0-9]+[.][0-9]+$' ]] || exit 2
 [[ "$mode" == local || "$mode" == distribution ]] || exit 2
+source scripts/version.sh
+expected_build=$(clipflow_build_number "${tag#v}")
 tmp="$(mktemp -d)"
 mount="$tmp/volume"
 mkdir "$mount"
@@ -28,6 +30,8 @@ for suffix in arm64 x86_64 universal; do
   codesign --verify --strict --verbose=2 "$app"
   [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" == com.clipflow.app ]]
   [[ "v$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "$tag" ]]
+  actual_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")
+  [[ "$actual_build" == "$expected_build" ]] || { echo "Build mismatch: $suffix $actual_build != $expected_build" >&2; exit 1; }
   [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" == 12.0 ]]
   cmp "$bin" "dist/ClipFlow-$suffix.app/Contents/MacOS/ClipFlowApp"
   if [[ "$suffix" == universal ]]; then

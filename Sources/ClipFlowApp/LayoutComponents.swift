@@ -43,6 +43,7 @@ struct CleanGlassBackground: View {
 struct DetailGlassBackground: View {
     var cornerRadius: CGFloat = ClipFlowLayout.overlayRadius
     var compactShadow = false
+    var elevation: CGFloat = 1
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -56,7 +57,8 @@ struct DetailGlassBackground: View {
             .white.opacity(dark ? 0.32 : 0.85), .white.opacity(dark ? 0.08 : 0.26)
         ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
         .shadow(color: .black.opacity(compactShadow ? 0.12 : (dark ? 0.32 : 0.16)),
-            radius: compactShadow ? 6 : 24, y: compactShadow ? 3 : 12)
+            radius: compactShadow ? 4 + 2 * elevation : 8 + 16 * elevation,
+            y: compactShadow ? 1 + 2 * elevation : 3 + 9 * elevation)
         .shadow(color: .black.opacity(compactShadow ? 0 : (dark ? 0.12 : 0.05)), radius: 4, y: 2)
         .allowsHitTesting(false)
     }

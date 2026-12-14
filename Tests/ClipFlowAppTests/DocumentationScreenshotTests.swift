@@ -24,7 +24,9 @@ final class DocumentationScreenshotTests: XCTestCase {
         let suite = "DocumentationScreenshot.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: temp) }
-        let store = ClipFlowStore(storageDirectory: temp, defaults: defaults)
+        let store = ClipFlowStore(storageDirectory: temp, defaults: defaults, syncDirectory: temp,
+                                  payloadRepository: MemorySensitivePayloadRepository(),
+                                  accessibility: RecordingAccessibilityTrust(trusted: true))
         let oldIcon = NSApp.applicationIconImage
         if let root = ProcessInfo.processInfo.environment["CLIPFLOW_PROJECT_DIR"] {
             NSApp.applicationIconImage = NSImage(contentsOfFile: root + "/assets/icon/ClipFlow-icon-1024.png")
@@ -247,11 +249,60 @@ final class DocumentationScreenshotTests: XCTestCase {
                     .overlay(RoundedRectangle(cornerRadius: 22)
                         .strokeBorder(Color.black.opacity(0.16), lineWidth: 1))
                     .padding(24)
-            }.frame(width: 388, height: 624)
+            }.frame(width: 388)
         }
         try export(detail(code), size: NSSize(width: 388, height: 624), name: "code-detail")
         // The 源码/预览 control is a SwiftUI pill, so the preview is selected up front.
         try export(detail(markdown, preferMarkdownPreview: true), size: NSSize(width: 388, height: 624), name: "markdown-preview")
-        try export(detail(imageItem), size: NSSize(width: 388, height: 624), name: "image-detail")
+        try export(detail(imageItem), size: NSSize(width: 388, height: 624), name: "image-detail") { root in
+            let window = try XCTUnwrap(root.window)
+            let drawer = try XCTUnwrap(InspectorViewLocator.view(named: InspectorAnchor.card, in: window))
+            window.setContentSize(NSSize(width: 388, height: ceil(drawer.bounds.height) + 48))
+        }
+
+        // Additional opt-in checks keep the normal documentation export fast. All the
+        // windows below share only the fixtures and the temporary defaults suite above.
+        guard ProcessInfo.processInfo.environment["CLIPFLOW_DETAIL_SHOTS"] == "1" else { return }
+        let compact = NSSize(width: ClipFlowLayout.libraryMinWidth, height: ClipFlowLayout.libraryMinHeight)
+        window.setContentSize(compact)
+        func savePage(_ name: String, dark: Bool = false) throws {
+            NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.appearance = NSApp.appearance
+            RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+            try save(try XCTUnwrap(window.contentView?.superview), name: name)
+        }
+        controller.navigation.selectSettings(.privacy)
+        try savePage("privacy-compact")
+        controller.navigation.settingsDraft.excludedAppsText += "\ncom.example.preview"
+        try savePage("privacy-draft")
+        controller.navigation.selectSettings(.sync)
+        try savePage("sync-dark", dark: true)
+        controller.navigation.select(.history)
+        store.selectedCategory = .protected
+        try savePage("protected-card")
+        store.selectedCategory = .all
+        let rows = store.filteredItems
+        let table = try XCTUnwrap(rows.first(where: { $0.sourceApp == "Microsoft Excel" }))
+        store.select(table)
+        try savePage("table-compact")
+        let middle = rows[rows.count / 2]
+        store.select(middle)
+        try savePage("deck-compact", dark: true)
+        store.searchText = "此关键词没有命中"
+        try savePage("search-empty")
+        store.searchText = ""
+        store.select(middle)
+        let extraction = CardExtractionModel()
+        extraction.expand(itemID: middle.id, reduceMotion: true)
+        try export(FolioTimeDeckView(items: rows, store: store, selection: store.historySelection,
+            pasteStack: store.pasteStack, extraction: extraction, palette: .resolve(for: .light),
+            onInspectOverlay: { _ in }, onPasteItem: { _ in })
+            .padding(16).background(FolioTheme.folioPage(for: .light)),
+            size: NSSize(width: 560, height: 482), name: "extracted-detail")
+        try export(QuickPastePanelView(store: store, preferredTargetName: "文本编辑",
+            onPaste: { _ in }, onOpenLibrary: {}, onClose: {}, initialMode: .fan,
+            initialSelectionID: middle.id).padding(12).background(backdrop),
+            size: NSSize(width: QuickPastePanelLayout.floatingCarouselWidth + 24,
+                         height: QuickPastePanelLayout.floatingCarouselHeight + 24), name: "fan-text")
     }
 }

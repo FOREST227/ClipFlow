@@ -114,10 +114,12 @@ struct ClipboardItem: Identifiable, Hashable, Codable, Sendable {
     var protectionStartedAt: Date { min(createdAt, captureTimestamp) }
 
     var timeLabel: String {
+        let now = Date()
+        if abs(now.timeIntervalSince(captureTimestamp)) < 1 { return "刚刚" }
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
         formatter.locale = Locale(identifier: "zh-Hans")
-        return formatter.localizedString(for: captureTimestamp, relativeTo: Date())
+        return formatter.localizedString(for: captureTimestamp, relativeTo: now)
     }
 
     // Derived from the redacted disk representation. Never persist an unlock flag.

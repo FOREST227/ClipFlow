@@ -275,7 +275,7 @@ final class RowInteractionTests: XCTestCase {
         var selections = 0
         var actions: [LibraryCardAction] = []
         row.update(rootView: AnyView(Text("row")), onSelect: { selections += 1 }, onInspect: {},
-            onAction: { actions.append($0) })
+            onAction: { actions.append($0); return true })
         func press(x: CGFloat, fromTop y: CGFloat) throws {
             row.mouseDown(with: try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
                 location: row.convert(NSPoint(x: x, y: row.isFlipped ? y : row.bounds.height - y), to: nil),
@@ -310,6 +310,93 @@ final class RowInteractionTests: XCTestCase {
 
         row.interactionEnabled = false
         XCTAssertFalse(row.hover.isHovered, "Rows behind an overlay drop their hover actions")
+    }
+
+    func testLockedHistoryUsesOnlyPinAndDetailsWithoutFalseConfirmation() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 72),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 72))
+        window.contentView = root
+        let row = LibraryInteractiveHostingView(frame: root.bounds)
+        root.addSubview(row)
+        var inspections = 0
+        var selections = 0
+        var actions: [LibraryCardAction] = []
+        func configure(locked: Bool) {
+            row.update(rootView: AnyView(Text("row")), needsExplicitReveal: locked,
+                       onSelect: { selections += 1 }, onInspect: { inspections += 1 },
+                       onAction: { actions.append($0); return $0 != .copy })
+        }
+        let layout = LibraryCardActionLayout.self
+        let right = root.bounds.width - layout.trailingInset
+        let y = layout.topInset + layout.barSize.height / 2
+        func press(_ x: CGFloat) throws {
+            row.hover.isHovered = true
+            let location = row.convert(CGPoint(x: x, y: row.isFlipped ? y : row.bounds.height - y), to: nil)
+            row.mouseDown(with: try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+                location: location, modifierFlags: [], timestamp: 1, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)))
+        }
+        configure(locked: false)
+        let oldCopy = try XCTUnwrap(row.accessibilityCustomActions()?.first)
+        let copyX = right - layout.barSize.width + layout.padding + layout.buttonSize.width / 2
+        try press(copyX)
+        XCTAssertEqual(actions, [.copy])
+        XCTAssertNil(row.hover.confirmedAction)
+        actions.removeAll()
+        configure(locked: true)
+        XCTAssertEqual(row.accessibilityCustomActions()?.map(\.name), ["查看详情", "置顶", "删除"])
+        XCTAssertEqual(oldCopy.handler?(), false)
+        try press(copyX)
+        XCTAssertEqual(selections, 1)
+        XCTAssertTrue(actions.isEmpty)
+        try press(right - LockedLibraryTool.width + layout.padding + LockedLibraryTool.buttonWidth / 2)
+        try press(right - layout.padding - LockedLibraryTool.buttonWidth / 2)
+        XCTAssertEqual(actions, [.pin])
+        XCTAssertEqual(inspections, 1)
+        XCTAssertNil(row.hover.confirmedAction)
+        configure(locked: false)
+        XCTAssertEqual(row.accessibilityCustomActions()?.map(\.name), ["复制", "置顶", "加入或移出顺序粘贴", "粘贴", "删除"])
+    }
+
+    func testLockedHistoryMenuPreservesExplicitRevealPinAndDeleteWithoutQueueing() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        var item = ClipboardClassifier.makeItem(text: "123456", sourceApp: "Demo", sourceBundleID: nil,
+                                                autoProtectSecrets: true, existingItem: nil)
+        item.secretPayloadRef = item.id.uuidString
+        item.fullText = ""
+        item.snippet = ""
+        try JSONEncoder().encode([item]).write(to: root.appendingPathComponent("history.json"))
+        let store = ClipFlowStore(storageDirectory: root, defaults: defaults, syncDirectory: root,
+                                  payloadRepository: MemorySensitivePayloadRepository(),
+                                  accessibility: RecordingAccessibilityTrust(trusted: false))
+        defer { store.flushPendingPersistenceForTests() }
+        let locked = try XCTUnwrap(store.item(withID: item.id))
+        XCTAssertTrue(locked.needsExplicitReveal)
+        var inspections = 0
+        let entries = LibraryRowActions.menu(id: locked.id, store: store) { inspections += 1 }
+        let reveal = store.isLegacyLocked(locked) ? "导入这条旧记录" : "显示内容"
+        let titles = entries.compactMap { entry -> String? in
+            if case let .action(title, _, _) = entry { return title }
+            return nil
+        }
+        XCTAssertEqual(titles, ["查看详情", "置顶", reveal, "删除条目"])
+        guard case let .action(_, _, inspect) = try XCTUnwrap(entries.first) else { return XCTFail() }
+        inspect()
+        XCTAssertEqual(inspections, 1)
+        XCTAssertNil(store.unlockingItemID)
+        XCTAssertFalse(LibraryRowActions.perform(.queue, id: locked.id, store: store))
+        XCTAssertTrue(store.pasteStack.queuedIDs.isEmpty)
     }
 
     func testActionBarGeometryMapsButtonsAndRejectsOutside() {

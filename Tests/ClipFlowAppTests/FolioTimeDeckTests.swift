@@ -158,6 +158,68 @@ final class FolioTimeDeckTests: XCTestCase {
         store.prewarmQuickPasteAssets(around: 0, limit: 0)
     }
 
+    func testHorizontalScrollStaysInsideWideSheetEvenAtItsEdges() throws {
+        _ = NSApplication.shared
+        let bounds = NSRect(x: 0, y: 0, width: 420, height: 220)
+        let window = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let sheet = NSScrollView(frame: bounds)
+        let document = NSView(frame: NSRect(x: 0, y: 0, width: 1050, height: 128))
+        sheet.documentView = document
+        let monitor = FolioDeckScrollMonitorView(frame: bounds)
+        let content = try XCTUnwrap(window.contentView)
+        content.addSubview(sheet)
+        content.addSubview(monitor)
+        window.orderFront(nil)
+        content.layoutSubtreeIfNeeded()
+        var steps: [Int] = []
+        monitor.onStep = { steps.append($0) }
+        func horizontal(_ delta: CGFloat) -> NSEvent {
+            TestScrollWheelEvent(windowNumber: window.windowNumber, point: NSPoint(x: 80, y: 70),
+                                 deltaY: 0, deltaX: delta)
+        }
+        for offset: CGFloat in [0, 230, 630] {
+            sheet.contentView.scroll(to: NSPoint(x: offset, y: 0))
+            XCTAssertFalse(monitor.handle(horizontal(-8)))
+            XCTAssertFalse(monitor.handle(horizontal(8)))
+        }
+        XCTAssertTrue(steps.isEmpty)
+        document.setFrameSize(NSSize(width: 204, height: 128))
+        XCTAssertTrue(monitor.handle(horizontal(-8)))
+        XCTAssertEqual(steps, [1])
+    }
+
+    func testWideTableInMountedDeckReceivesSidewaysWheel() throws {
+        _ = NSApplication.shared
+        let context = try InspectorTestContext()
+        defer { context.cleanup() }
+        let store = context.store
+        let other = try context.text("另一条")
+        let columns = (1...10).map { "数据列\($0)" }.joined(separator: "\t")
+        var table = try context.text(columns + "\n" + columns)
+        table.labels = [SpreadsheetPreview.tableLabel]
+        store.select(table)
+        let deck = FolioTimeDeckView(items: [table, other], store: store, selection: store.historySelection,
+            pasteStack: store.pasteStack, extraction: CardExtractionModel(), palette: .resolve(for: .light),
+            onInspectOverlay: { _ in }, onPasteItem: { _ in }).frame(width: 510, height: 405)
+        let host = NSHostingController(rootView: deck)
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.orderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        let monitor = try XCTUnwrap(InspectorTestContext.descendants(host.view, FolioDeckScrollMonitorView.self).first)
+        let sheet = try XCTUnwrap(InspectorTestContext.descendants(host.view, NSScrollView.self).first {
+            ($0.documentView?.bounds.width ?? 0) > $0.contentView.bounds.width + 2
+        })
+        let point = sheet.convert(CGPoint(x: sheet.bounds.midX, y: 25), to: nil)
+        XCTAssertTrue(monitor.bounds.contains(monitor.convert(point, from: nil)))
+        XCTAssertFalse(monitor.handle(TestScrollWheelEvent(windowNumber: window.windowNumber,
+                                                          point: point, deltaY: 0, deltaX: -12)))
+        XCTAssertEqual(store.selectedItemID, table.id)
+    }
+
     func testScrollMonitorsYieldToCardDetailAndImageWheelZoomWorks() async throws {
         _ = NSApplication.shared
         let window = NSWindow(
@@ -582,11 +644,13 @@ private final class TestScrollWheelEvent: NSEvent {
     private let number: Int
     private let point: NSPoint
     private let dy: CGFloat
+    private let dx: CGFloat
 
-    init(windowNumber: Int, point: NSPoint, deltaY: CGFloat) {
+    init(windowNumber: Int, point: NSPoint, deltaY: CGFloat, deltaX: CGFloat = 0) {
         self.number = windowNumber
         self.point = point
         self.dy = deltaY
+        self.dx = deltaX
         super.init()
     }
 
@@ -595,7 +659,7 @@ private final class TestScrollWheelEvent: NSEvent {
     override var windowNumber: Int { number }
     override var locationInWindow: NSPoint { point }
     override var hasPreciseScrollingDeltas: Bool { false }
-    override var scrollingDeltaX: CGFloat { 0 }
+    override var scrollingDeltaX: CGFloat { dx }
     override var scrollingDeltaY: CGFloat { dy }
     override var phase: NSEvent.Phase { [] }
     override var momentumPhase: NSEvent.Phase { [] }

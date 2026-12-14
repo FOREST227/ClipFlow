@@ -8,6 +8,7 @@ struct MenuBarView: View {
     @ObservedObject private var pasteStack: PasteStackState
     @ViewState private var copiedQuickID: UUID?
     @ViewState private var hoveredQuickID: UUID?
+    @ViewState private var clearFeedback: Task<Void, Never>?
     private var palette: ClipFlowPalette { .resolve(for: colorScheme) }
 
     init(store: ClipFlowStore) {
@@ -29,7 +30,7 @@ struct MenuBarView: View {
                     Image(systemName: "square.stack.3d.down.right")
                         .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
                         .frame(width: 16)
-                    Text("顺序粘贴")
+                    Text("自动入队")
                         .font(.system(size: ClipFlowType.meta, weight: .medium))
                     if !pasteStack.queuedIDs.isEmpty {
                         Text("\(pasteStack.queuedIDs.count) 条排队")
@@ -51,25 +52,45 @@ struct MenuBarView: View {
                     Toggle("顺序粘贴", isOn: $pasteStack.autoCollectEnabled)
                         .labelsHidden()
                         .toggleStyle(FolioSwitchToggleStyle())
-                        .accessibilityLabel("顺序粘贴")
+                        .accessibilityLabel("新复制的记录自动加入待贴队列")
                 }
                 .frame(height: 34)
 
                 if !quickPinnedOrRecent.isEmpty {
                     Divider()
-                    VStack(spacing: 4) {
-                        ForEach(Array(quickPinnedOrRecent.enumerated()), id: \.element.id) { idx, item in
+                    HStack(spacing: 6) {
+                        Text("快速复制").font(.system(size: ClipFlowType.meta, weight: .semibold))
+                            .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
+                        Spacer()
+                        Text("置顶与最近").font(.system(size: ClipFlowType.mono))
+                            .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                    }
+                    .padding(.top, 8)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
+                    VStack(spacing: 2) {
+                        ForEach(quickPinnedOrRecent) { item in
                             let isCopied = copiedQuickID == item.id
                             let isHovered = hoveredQuickID == item.id
                             Button {
+                                if item.needsExplicitReveal {
+                                    store.selectedCategory = .protected
+                                    store.searchText = ""
+                                    store.historySelection.selectForLibrary(item.id, mode: store.libraryViewMode)
+                                    AppNavigationCenter.shared.dismissMenuBarPopover?()
+                                    AppNavigationCenter.shared.openLibrary()
+                                    return
+                                }
                                 if ClipFlowRuntime.shared.copyToClipboard(item) {
                                     withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
                                         copiedQuickID = item.id
                                     }
                                     let id = item.id
-                                    Task { @MainActor in
+                                    clearFeedback?.cancel()
+                                    clearFeedback = Task { @MainActor in
                                         try? await Task.sleep(nanoseconds: 1_000_000_000)
-                                        if copiedQuickID == id { copiedQuickID = nil }
+                                        guard !Task.isCancelled, copiedQuickID == id else { return }
+                                        withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) { copiedQuickID = nil }
                                     }
                                 }
                             } label: {
@@ -78,19 +99,29 @@ struct MenuBarView: View {
                                     Text(PasteStackTrayView.shortLabel(for: item, store: store))
                                         .font(.system(size: ClipFlowType.meta, weight: .medium))
                                         .lineLimit(1)
+                                    if item.pinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: ClipFlowType.mono))
+                                            .foregroundStyle(ClipCategory.pinned.labelColor(for: colorScheme))
+                                            .accessibilityLabel("已置顶")
+                                    }
                                     Spacer(minLength: 4)
                                     if isCopied {
                                         Text("✓ 已复制")
                                             .font(.system(size: ClipFlowType.mono, weight: .semibold))
                                             .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
-                                    } else if item.autoExpire && item.expiresAt != nil {
-                                        ExpiryCountdownRing(item: item, compact: true)
                                     } else {
-                                        TactileKeycap(label: "⌘\(idx + 1)")
+                                        if item.autoExpire && item.expiresAt != nil {
+                                            ExpiryCountdownRing(item: item, compact: true)
+                                        }
+                                        Image(systemName: item.needsExplicitReveal ? "lock" : "doc.on.doc")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(isHovered ? FolioTheme.sageAccent(for: colorScheme) : ClipFlowPalette.secondaryText(for: colorScheme))
+                                            .accessibilityHidden(true)
                                     }
                                 }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 5)
+                                .padding(.horizontal, 4)
+                                .frame(height: 28)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         .fill(
@@ -103,6 +134,7 @@ struct MenuBarView: View {
                                 .animation(reduceMotion ? nil : .easeOut(duration: isHovered ? 0.15 : 0.12), value: isHovered)
                             }
                             .buttonStyle(.plain)
+                            .help(item.needsExplicitReveal ? "在活页夹中查看受保护记录" : "复制此条到剪贴板")
                             .onHover { hovering in
                                 hoveredQuickID = hovering ? item.id : (hoveredQuickID == item.id ? nil : hoveredQuickID)
                             }
@@ -188,14 +220,21 @@ struct MenuBarView: View {
                 .accessibilityLabel("电源操作")
                 .help("重启或退出 ClipFlow")
             }
-            Text(store.statusSummary).font(.system(size: ClipFlowType.mono))
-                .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
-                .lineLimit(1).help(store.statusSummary)
+            if !store.capturePaused && store.statusSummary != "正在监听系统剪贴板" {
+                Text(store.statusSummary).font(.system(size: 11))
+                    .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                    .lineLimit(2).help(store.statusSummary)
+            }
         }
         .padding(16)
         .frame(width: ClipFlowLayout.menuWidth)
         .fixedSize(horizontal: false, vertical: true)
         .background(FolioTheme.folioPage(for: colorScheme))
+        .onDisappear {
+            clearFeedback?.cancel()
+            copiedQuickID = nil
+            hoveredQuickID = nil
+        }
     }
 
     private func statusToggle(_ title: String, icon: String, tint: Color, isOn: Binding<Bool>) -> some View {

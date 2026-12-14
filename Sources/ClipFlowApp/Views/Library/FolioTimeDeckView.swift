@@ -69,6 +69,16 @@ final class CardExtractionModel: ObservableObject {
         onComplete = nil
     }
 
+    #if DEBUG
+    func sample(itemID: UUID, travel: CGFloat, expanding: Bool) {
+        stopTimer()
+        progress = PaperMotion.unit(travel)
+        targetItemID = progress > 0 ? itemID : nil
+        animatingTo = expanding && progress > 0 ? 1 : 0
+        onComplete = nil
+    }
+    #endif
+
     private func startLoop() {
         guard !displayLink.isRunning else { return }
         lastTimestamp = ProcessInfo.processInfo.systemUptime
@@ -82,7 +92,7 @@ final class CardExtractionModel: ObservableObject {
         let dt = max(0.001, min(0.033, now - lastTimestamp))
         lastTimestamp = now
 
-        let duration: CGFloat = animatingTo > 0.5 ? 0.28 : 0.24
+        let duration = animatingTo > 0.5 ? PaperMotion.open : PaperMotion.close
         let step = CGFloat(dt) / duration
         let next: CGFloat
         if animatingTo > progress {
@@ -160,8 +170,8 @@ struct FolioTimeDeckView: View {
     @ViewState private var showsMarkdownPreview = false
     @ViewState private var codeLanguage = "自动识别"
     @ViewState private var copiedItemID: UUID?
+    @ViewState private var copyFeedback: Task<Void, Never>?
     @ViewState private var hoveredPeekIndex: Int?
-    @ViewState private var activeCardRectInWindow: CGRect = .zero
     @ViewState private var isDialScrubbing = false
     @ViewState private var isLongGliding = false
     @ViewState private var pendingDeleteItem: ClipboardItem? = nil
@@ -201,11 +211,12 @@ struct FolioTimeDeckView: View {
 
     var body: some View {
         let activeLineCount: Int = {
-            guard !scrollModel.isInteracting, let item = activeItem, !item.isImage else { return 0 }
+            guard !scrollModel.isInteracting, let item = activeItem, !item.isImage,
+                  !item.isSensitive || store.isRevealed(item) else { return 0 }
             return Self.fastLineCount(of: item.fullText)
         }()
 
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 4) {
             if !items.isEmpty {
                 deckStage()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -241,7 +252,7 @@ struct FolioTimeDeckView: View {
                         }
                     }
                 )
-                .frame(width: 64)
+                .frame(width: 62) // Includes 44 pt for a two-digit time such as 27分钟前.
                 .frame(maxHeight: .infinity)
             }
         }
@@ -282,6 +293,12 @@ struct FolioTimeDeckView: View {
             scrollModel.jump(to: selectedIndex)
             store.prewarmQuickPasteAssets(around: selectedIndex, limit: 16, in: items)
         }
+        .onDisappear {
+            copyFeedback?.cancel()
+            copiedItemID = nil
+            scrollModel.stopImmediately()
+            extraction.reset()
+        }
         .onChangeBackward(of: scrollModel.isInteracting) {
             if !scrollModel.isInteracting {
                 isLongGliding = false
@@ -296,11 +313,20 @@ struct FolioTimeDeckView: View {
                 codeLanguage = "自动识别"
             }
         }
+        .onChangeBackward(of: selectedIndex) {
+            scrollModel.followSelection(index: selectedIndex, count: items.count,
+                                        immediate: reduceMotion || extraction.isExpanded)
+        }
         .onChangeBackward(of: selection.itemID) {
-            let idx = selectedIndex
-            if !scrollModel.isInteracting, Int(round(scrollModel.progress)) != idx {
-                scrollModel.animateTo(index: idx, maxIndex: max(0, items.count - 1), reduceMotion: reduceMotion)
-            }
+            if extraction.isExpanded && extraction.targetItemID != selection.itemID { extraction.reset() }
+        }
+        .onChangeBackward(of: extraction.targetItemID) {
+            guard let id = extraction.targetItemID, let index = items.firstIndex(where: { $0.id == id }) else { return }
+            scrollModel.jump(to: index)
+        }
+        .onReceive(selection.revealRequests) { id in
+            guard isEnabled, let index = items.firstIndex(where: { $0.id == id }) else { return }
+            scrollModel.followSelection(index: index, count: items.count, immediate: reduceMotion)
         }
         .onChangeBackward(of: items.count) {
             let clamped = min(max(0, selectedIndex), max(0, items.count - 1))
@@ -329,14 +355,19 @@ struct FolioTimeDeckView: View {
                 if extraction.targetItemID == target.id {
                     extraction.reset()
                 }
-                store.delete(target.id)
+                // Never keep a protected preview alive for an exit transition.
+                if reduceMotion || target.isSensitive || target.needsExplicitReveal {
+                    store.delete(target.id)
+                } else {
+                    withAnimation(ClipFlowMotion.pageSwitch) { store.delete(target.id) }
+                }
                 pendingDeleteItem = nil
             }
             Button("取消", role: .cancel) {
                 pendingDeleteItem = nil
             }
         } message: { target in
-            Text("「\(peekingTitle(for: target))」将被永久移除，此操作不能撤销。")
+            Text(target.isSensitive ? "将删除此条受保护记录。此操作不能撤销。" : "「\(frontTitle(for: target))」将被永久移除，此操作不能撤销。")
         }
     }
 
@@ -372,9 +403,7 @@ struct FolioTimeDeckView: View {
         let current = scrollModel.progress
         let distance = CGFloat(target) - current
         let isLongJump = abs(distance) > 3
-        if isLongJump {
-            isLongGliding = true
-        }
+        if isLongJump && !reduceMotion { isLongGliding = true }
         if !reduceMotion && abs(distance) > 10 {
             let launch = CGFloat(target) - (distance > 0 ? 8 : -8)
             scrollModel.scrub(to: launch, maxIndex: items.count - 1)
@@ -386,10 +415,9 @@ struct FolioTimeDeckView: View {
     }
 
     private func openCardDetail(_ item: ClipboardItem) {
-        if scrollModel.isInteracting {
-            let settled = activeCenterIndex
-            scrollModel.jump(to: settled)
-            commitCenter(index: settled)
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            scrollModel.jump(to: index)
+            commitCenter(index: index)
         }
         extraction.toggle(itemID: item.id, reduceMotion: reduceMotion)
     }
@@ -402,43 +430,26 @@ struct FolioTimeDeckView: View {
     ///   lower margin (higher z-order), anchored dynamically above the archival box front lip.
     private func deckStage() -> some View {
         GeometryReader { proxy in
-            let rearCount = 5
-            let frontCount = 4
-            let topMargin: CGFloat = 4
-            let rearStep: CGFloat = 20
-            let frontStep: CGFloat = 28
-            let frontBaseHeight: CGFloat = 52
-            let boxLipHeight: CGFloat = 40
             let progress = scrollModel.progress
-            let visibleRearSpan = min(CGFloat(rearCount), max(0, progress))
-            let extractedTopY: CGFloat = topMargin + rearStep * visibleRearSpan
-            let remainingFront = max(0, CGFloat(max(0, items.count - 1)) - progress)
-            let visibleFrontSpan = min(CGFloat(frontCount), max(1.0, remainingFront))
-            let hasFrontCards = remainingFront > 0.02
-            let frontStartY = max(
-                extractedTopY + 150,
-                proxy.size.height - boxLipHeight - frontBaseHeight - (visibleFrontSpan - 1) * frontStep
-            )
-            // Fixed card height (sized for the fully-risen position) so scrolling only translates cards and never reflows content.
-            let cardHeight = max(250, proxy.size.height - (topMargin + rearStep * CGFloat(rearCount)) - 10)
-            let bodyBottomClearance = hasFrontCards
-                ? (boxLipHeight + frontBaseHeight + (visibleFrontSpan - 1) * frontStep - 10)
-                : (boxLipHeight + 14)
-
-            // Fluid overlapping extraction curves (zero mechanical pause!):
-            // - Pull-up starts immediately (0.0 -> 0.72) in one smooth ease-out arc.
-            // - Forward flip (zIndex -> 300) triggers early at ep > 0.24 once the card starts rising out,
-            //   and expansion (0.22 -> 1.0) overlaps smoothly right into the same continuous upward motion!
-            let ep = extraction.progress
-            let rawPull = min(1, max(0, ep / 0.72))
-            let pullEase = 1 - pow(1 - rawPull, 3)
-            let rawExpand = min(1, max(0, (ep - 0.22) / 0.78))
-            let expandEase = 1 - pow(1 - rawExpand, 3)
-            let boxClearShift: CGFloat = reduceMotion ? 0 : (12 * pullEase)
-            let backgroundDimOpacity: Double = max(0, 1.0 - Double(expandEase) * 1.18)
+            let layout = FolioDeckLayout(height: proxy.size.height, count: items.count, progress: progress)
+            let rearCount = layout.rearCount
+            let frontCount = layout.frontCount
+            let rearStep = layout.rearStep
+            let frontStep = layout.frontStep
+            let boxLipHeight = layout.lipHeight
+            let extractedTopY = layout.top
+            let frontStartY = layout.frontStart
+            let cardHeight = max(224, proxy.size.height - 12)
+            let bodyBottomClearance = max(0, cardHeight + extractedTopY - layout.visibleEdge + 2)
+            let lift = PaperMotion.Lift(extraction.progress, reduced: reduceMotion)
+            let ep = lift.travel
+            let pullEase = lift.rise
+            let expandEase = lift.spread
+            let boxClearShift = 24 * lift.retreat
+            let backgroundDimOpacity = 1 - Double(PaperMotion.smooth((ep - 0.10) / 0.77))
 
             let hoveredRearIndex: Int? = {
-                guard !scrollModel.isInteracting, !extraction.isActive, let h = hoveredPeekIndex else { return nil }
+                guard !reduceMotion, !scrollModel.isInteracting, !extraction.isActive, let h = hoveredPeekIndex else { return nil }
                 return (progress - CGFloat(h)) >= 0.72 ? h : nil
             }()
 
@@ -450,7 +461,7 @@ struct FolioTimeDeckView: View {
                     let absSlot = abs(slotDelta)
                     let isExtractingCard = extraction.isExtracting(entry.item.id)
                     let isRearOrFrontTab = !isExtractingCard && absSlot >= 0.72
-                    let isPeekHovered = !scrollModel.isInteracting && !extraction.isActive && hoveredPeekIndex == entry.index && isRearOrFrontTab
+                    let isPeekHovered = !reduceMotion && !scrollModel.isInteracting && !extraction.isActive && hoveredPeekIndex == entry.index && isRearOrFrontTab
                     // Continuous depth & smooth focus ramp that reaches 0.0 cleanly at absSlot == 0.72 (ZERO flash!)
                     let continuousDepth: CGFloat = isExtractingCard ? 0 : min(3.0, absSlot * 0.65)
                     let focusEmphasis: Double = isExtractingCard ? 1.0 : max(0, min(1, Double(1.0 - absSlot / 0.72)))
@@ -475,11 +486,11 @@ struct FolioTimeDeckView: View {
                     }()
                     let topY: CGFloat = {
                         if isExtractingCard {
-                            return baseTopY * (1 - pullEase)
+                            return baseTopY * (1 - pullEase) + 3 * lift.bend
                         }
                         if slotDelta < 0 {
                             let pullUp: CGFloat = isPeekHovered ? Self.hoverPeekPull : 0
-                            return baseTopY - pullUp + boxClearShift
+                            return baseTopY - pullUp + boxClearShift * (1 + 0.14 * min(absSlot, 4))
                         }
                         if isPeekHovered {
                             return max(2, baseTopY - 8)
@@ -492,7 +503,7 @@ struct FolioTimeDeckView: View {
                     let cardWidth: CGFloat = {
                         let normalW = max(180, proxy.size.width * baseWidthScale)
                         guard isExtractingCard else { return normalW }
-                        return normalW + (proxy.size.width - normalW) * expandEase
+                        return normalW + (proxy.size.width - normalW) * expandEase - 6 * lift.bend
                     }()
                     let resolvedHeight: CGFloat = {
                         guard isExtractingCard else { return cardHeight }
@@ -503,7 +514,7 @@ struct FolioTimeDeckView: View {
                         : bodyBottomClearance
 
                     let cardOpacity: Double = {
-                        let base = Self.interpolatedVisibility(slotDelta: slotDelta)
+                        let base = layout.opacity(at: slotDelta)
                         if isExtractingCard { return 1.0 }
                         return base * backgroundDimOpacity
                     }()
@@ -526,10 +537,11 @@ struct FolioTimeDeckView: View {
                                 index: entry.index,
                                 continuousDepth: continuousDepth,
                                 focusEmphasis: focusEmphasis,
+                                elevation: isExtractingCard ? lift.rise : 0,
                                 bottomClearance: resolvedBottomClearance,
                                 isFastPreview: (scrollModel.isInteracting || isDialScrubbing || isLongGliding) && !isExtractingCard,
                                 isExtractedDetail: isExtractingCard && extraction.isExpanded,
-                                metadataReveal: isExtractingCard ? Double(expandEase) : 0
+                                metadataReveal: isExtractingCard ? Double(lift.ink) : 0
                             )
                         } else {
                             PeekingFolderCardView(
@@ -539,9 +551,10 @@ struct FolioTimeDeckView: View {
                                 depthStep: Int((continuousDepth * 24).rounded()),
                                 shortcutIndex: entry.index,
                                 isFrontFolder: slotDelta < 0,
+                                tabHeight: slotDelta < 0 ? frontStep : rearStep,
                                 isHovered: isPeekHovered,
                                 isRevealed: store.isRevealed(entry.item),
-                                wellColor: unifiedContentWellColor
+                                wellColor: entry.item.isImage ? unifiedContentWellColor : FolioTheme.paperWell(code: entry.item.kind == .code, scheme: colorScheme)
                             ) {
                                 selectCard(at: entry.index)
                             }
@@ -549,16 +562,24 @@ struct FolioTimeDeckView: View {
                         }
                     }
                     .frame(width: cardWidth, height: resolvedHeight)
+                    .transition(reduceMotion || entry.item.isSensitive || entry.item.needsExplicitReveal
+                        ? .identity
+                        : .asymmetric(insertion: .opacity,
+                                      removal: .offset(x: -36, y: 8).combined(with: .opacity)))
+                    .rotation3DEffect(.degrees(isExtractingCard ? -5.5 * Double(lift.bend) : 0),
+                                      axis: (x: 1, y: 0, z: 0), anchor: .top, perspective: 0.48)
+                    .rotationEffect(.degrees(isExtractingCard ? -0.65 * Double(lift.bend) : 0), anchor: .top)
                     .offset(y: topY)
                     .opacity(cardOpacity)
+                    .accessibilityHidden(!isExtractingCard && (extraction.isActive || !layout.isExposed(slotDelta)))
                     .zIndex(zOrder)
                     .allowsHitTesting(
                         isExtractingCard
                             ? true
-                            : (!extraction.isActive && !isLongGliding && slotDelta >= -4.35 && slotDelta <= 5.35)
+                            : (!extraction.isActive && !isLongGliding && layout.isExposed(slotDelta))
                     )
                     .animation(
-                        (reduceMotion || scrollModel.isInteracting) ? nil : .spring(response: 0.24, dampingFraction: 0.86),
+                        (reduceMotion || scrollModel.isInteracting) ? nil : ClipFlowMotion.paperHover,
                         value: hoveredPeekIndex
                     )
                 }
@@ -568,6 +589,7 @@ struct FolioTimeDeckView: View {
                     .frame(width: proxy.size.width, height: boxLipHeight)
                     .offset(y: max(0, proxy.size.height - boxLipHeight) + boxClearShift)
                     .opacity(backgroundDimOpacity)
+                    .accessibilityHidden(extraction.isActive)
                     .allowsHitTesting(!extraction.isActive)
                     .zIndex(220)
             }
@@ -576,14 +598,14 @@ struct FolioTimeDeckView: View {
             .overlay(DeckHoverTracker(onMove: { y in
                 // Geometry-based hover matching each card's CURRENT visual exposed strip
                 // (accounting for in-slot front pull-up and rear parting shift).
-                guard let y, !extraction.isActive, !scrollModel.isInteracting else {
+                guard !reduceMotion, let y, !extraction.isActive, !scrollModel.isInteracting else {
                     if hoveredPeekIndex != nil { hoveredPeekIndex = nil }
                     return
                 }
                 var tabs: [(index: Int, baseTop: CGFloat, isFront: Bool)] = []
                 for e in visibleEntries {
                     let sd = progress - CGFloat(e.index)
-                    if abs(sd) < 0.72 { continue }
+                    if abs(sd) < 0.72 || !layout.isExposed(sd) { continue }
                     let top = Self.interpolatedTopY(
                         slotDelta: sd, rearCount: rearCount, frontCount: frontCount,
                         rearStep: rearStep, frontStep: frontStep,
@@ -636,8 +658,8 @@ struct FolioTimeDeckView: View {
         }
     }
 
-    nonisolated static let hoverPeekPull: CGFloat = 56
-    nonisolated static let hoverRearPartShift: CGFloat = 52
+    nonisolated static let hoverPeekPull: CGFloat = 46
+    nonisolated static let hoverRearPartShift: CGFloat = 42
 
     static func interpolatedTopY(
         slotDelta: CGFloat,
@@ -686,10 +708,6 @@ struct FolioTimeDeckView: View {
         }
     }
 
-    static func interpolatedVisibility(slotDelta: CGFloat) -> Double {
-        (slotDelta >= -4.55 && slotDelta <= 5.55) ? 1.0 : 0.0
-    }
-
     private func archivalBoxFrontLip(height: CGFloat) -> some View {
         let shape = ArchivalBoxLipShape(cornerRadius: 14, notchWidth: 68, notchDepth: 6)
         let boxFill = colorScheme == .dark
@@ -698,65 +716,51 @@ struct FolioTimeDeckView: View {
 
         return ZStack {
             shape
-                .fill(boxFill)
+                .fill(LinearGradient(colors: [FolioTheme.deckCardFill(depth: 0, for: colorScheme), boxFill],
+                                     startPoint: .top, endPoint: .bottom))
+                .overlay(shape.inset(by: 1).strokeBorder(FolioTheme.paperEdge(for: colorScheme), lineWidth: 1))
                 .overlay(
-                    shape.strokeBorder(FolioTheme.strongHairline(for: colorScheme), lineWidth: 1)
+                    shape.strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 0.8)
                 )
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.09), radius: 8, y: -3)
 
             HStack(spacing: 10) {
-                if activeCenterIndex < 9 {
-                    TactileKeycap(label: "⌘\(activeCenterIndex + 1)")
-                } else {
-                    Color.clear.frame(width: 24, height: 18)
+                Group {
+                    if activeCenterIndex < 9 {
+                        TactileKeycap(label: "⌘\(activeCenterIndex + 1)")
+                    } else {
+                        Color.clear.frame(height: 18)
+                    }
                 }
+                .frame(width: 64, alignment: .leading)
 
                 Spacer(minLength: 8)
 
                 // Recessed Brass/Paper Index Label Plate (`13 / 78` + `↑ ↓`)
-                HStack(spacing: 6) {
-                    Button {
-                        stepDeck(by: -1)
-                    } label: {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                            .frame(width: 20, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(activeCenterIndex == 0)
-                    .foregroundStyle(activeCenterIndex == 0 ? Color.secondary.opacity(0.35) : ClipFlowPalette.secondaryText(for: colorScheme))
-                    .help("上一张卡片 (↑)")
-
-                    Text(String(format: "%02d / %02d", activeCenterIndex + 1, max(1, items.count)))
-                        .font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color.primary.opacity(0.84))
-                        .fixedSize()
-
-                    Button {
-                        stepDeck(by: 1)
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                            .frame(width: 20, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(activeCenterIndex + 1 >= items.count)
-                    .foregroundStyle(activeCenterIndex + 1 >= items.count ? Color.secondary.opacity(0.35) : ClipFlowPalette.secondaryText(for: colorScheme))
-                    .help("下一张卡片 (↓)")
+                if items.count == 1 {
+                    Text("仅 1 张").font(.system(size: ClipFlowType.meta, weight: .medium))
+                        .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                } else {
+                    deckPager
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(FolioTheme.deckCardFill(depth: 0, for: colorScheme), in: Capsule(style: .continuous))
-                .overlay(Capsule(style: .continuous).strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1))
 
                 Spacer(minLength: 8)
 
-                Text("空格 详情")
-                    .font(.system(size: ClipFlowType.mono, weight: .medium))
-                    .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme).opacity(0.75))
-                    .fixedSize()
+                Button {
+                    if let activeItem { openCardDetail(activeItem) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "space")
+                        Text("详情")
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                    .frame(height: 26).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("空格 · 抽出当前卡片")
+                .accessibilityLabel("查看当前卡片详情")
+                .frame(width: 64, alignment: .trailing)
             }
             .padding(.horizontal, 14)
             .padding(.top, 5)
@@ -764,52 +768,95 @@ struct FolioTimeDeckView: View {
         .frame(height: height)
     }
 
+    private var deckPager: some View {
+        HStack(spacing: 6) {
+            Button {
+                stepDeck(by: -1)
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: ClipFlowType.mono, weight: .semibold))
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(activeCenterIndex == 0)
+            .foregroundStyle(activeCenterIndex == 0 ? Color.secondary.opacity(0.35) : ClipFlowPalette.secondaryText(for: colorScheme))
+            .help("上一张卡片 (↑)")
+
+            Text(String(format: "%02d / %02d", activeCenterIndex + 1, max(1, items.count)))
+                .font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color.primary.opacity(0.84))
+                .fixedSize()
+
+            Button {
+                stepDeck(by: 1)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: ClipFlowType.mono, weight: .semibold))
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(activeCenterIndex + 1 >= items.count)
+            .foregroundStyle(activeCenterIndex + 1 >= items.count ? Color.secondary.opacity(0.35) : ClipFlowPalette.secondaryText(for: colorScheme))
+            .help("下一张卡片 (↓)")
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 24)
+        .background(FolioTheme.deckCardFill(depth: 0, for: colorScheme), in: Capsule(style: .continuous))
+        .overlay(Capsule(style: .continuous).strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1))
+    }
+
     private func frontFocusCard(
         item: ClipboardItem,
         index: Int,
         continuousDepth: CGFloat,
         focusEmphasis: Double,
+        elevation: CGFloat,
         bottomClearance: CGFloat,
         isFastPreview: Bool,
         isExtractedDetail: Bool,
         metadataReveal: Double
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let markdownAvailable = !isFastPreview
-            && (!item.isSensitive || store.isRevealed(item))
+        let concealed = item.isSensitive && !store.isRevealed(item)
+        let grid = concealed || isFastPreview ? nil : SpreadsheetPreview.grid(for: item)
+        // A one-line note already appears verbatim in the selectable body.
+        let sourceHeading = !item.isSensitive && item.kind == .text && !item.sourceApp.isEmpty
+            && Self.fastLineCount(of: item.fullText) == 1
+        let markdownAvailable = !isFastPreview && !concealed && grid == nil
             && DetailTextFormat.isMarkdown(store.displayFullText(for: item))
-        let isQueued = pasteStack.contains(item.id)
-        let justCopied = copiedItemID == item.id
-
         return VStack(alignment: .leading, spacing: 10) {
-            // Card Header: Metadata on left + Complete Action Group on right (unobstructed above front folders)
+            // Keep identity and frequent actions stable; optional actions share a menu.
             HStack(alignment: .center, spacing: 8) {
-                AppIconBadgeView(item: item, size: 26)
+                AppIconBadgeView(item: item, size: 28)
 
                 VStack(alignment: .leading, spacing: 1.5) {
                     HStack(spacing: 5) {
-                        Text(frontTitle(for: item))
-                            .font(.system(size: ClipFlowType.cardTitle, weight: .semibold))
+                        Text(sourceHeading ? item.sourceApp : frontTitle(for: item))
+                            .font(.system(size: 15, weight: .semibold))
                             .lineLimit(1)
-                        Text(item.kind.label)
+                        Text(grid != nil ? SpreadsheetPreview.tableLabel : item.kind.label)
                             .font(.system(size: ClipFlowType.mono, weight: .semibold))
                             .foregroundStyle(item.kind.labelColor(for: colorScheme))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
+                            .fixedSize()
                             .background(item.kind.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         if item.pinned {
                             Image(systemName: "pin.fill")
+                                .transition(reduceMotion ? .identity : .offset(y: -6).combined(with: .opacity))
                                 .font(.system(size: ClipFlowType.mono))
                                 .foregroundStyle(ClipCategory.pinned.labelColor(for: colorScheme))
                         }
                     }
 
-                    Text(cardMetadata(for: item))
+                    Text(cardMetadata(for: item, sourceHeading: sourceHeading))
                         .font(.system(size: ClipFlowType.meta))
                         .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
                         .lineLimit(1)
                 }
-                .layoutPriority(-1)
+                .layoutPriority(0)
 
                 Spacer(minLength: 4)
 
@@ -817,175 +864,163 @@ struct FolioTimeDeckView: View {
                     ExpiryCountdownRing(item: item, compact: true)
                 }
 
-                // Compact Action Icon Group
-                HStack(spacing: 4) {
-                    if item.privacy != .standard {
-                        Button {
-                            store.toggleReveal(item.id)
-                        } label: {
-                            Image(systemName: store.isRevealed(item) ? "eye.slash" : "eye")
-                                .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                                .frame(width: 26, height: 26)
-                        }
-                        .buttonStyle(FolioButtonStyle(prominence: .secondary, height: 26, horizontalPadding: 0, cornerRadius: 7))
-                        .help(store.isRevealed(item) ? "隐藏敏感内容" : "显示敏感内容")
-                    }
-
-                    Button {
-                        withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
-                            pasteStack.toggle(item.id)
-                        }
-                    } label: {
-                        Image(systemName: isQueued ? "checkmark" : "plus")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(FolioButtonStyle(prominence: isQueued ? .tonalAccent : .secondary, height: 26, horizontalPadding: 0, cornerRadius: 7))
-                    .help(isQueued ? "移出顺序粘贴" : "加入顺序粘贴")
-
-                    Button {
-                        if ClipFlowRuntime.shared.copyToClipboard(item) {
-                            withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
-                                copiedItemID = item.id
-                            }
-                            let currentID = item.id
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 1_200_000_000)
-                                if copiedItemID == currentID {
-                                    withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
-                                        copiedItemID = nil
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: justCopied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(FolioButtonStyle(prominence: justCopied ? .tonalAccent : .secondary, height: 26, horizontalPadding: 0, cornerRadius: 7))
-                    .help(justCopied ? "已复制到剪贴板" : "复制")
-
-                    Button {
-                        withAnimation(reduceMotion ? nil : ClipFlowMotion.selection) {
-                            store.togglePin(item.id)
-                        }
-                    } label: {
-                        Image(systemName: item.pinned ? "pin.fill" : "pin")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                            .foregroundStyle(item.pinned ? ClipCategory.pinned.labelColor(for: colorScheme) : Color.primary.opacity(0.78))
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(FolioButtonStyle(prominence: .secondary, height: 26, horizontalPadding: 0, cornerRadius: 7))
-                    .help(item.pinned ? "取消置顶" : "置顶卡片")
-
-                    Button {
-                        openCardDetail(item)
-                    } label: {
-                        Image(systemName: isExtractedDetail ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(FolioButtonStyle(prominence: isExtractedDetail ? .tonalAccent : .secondary, height: 26, horizontalPadding: 0, cornerRadius: 7))
-                    .help(isExtractedDetail ? "放回归档盒 (Esc)" : "抽出卡片查看详情 (空格)")
-                    .accessibilityLabel(isExtractedDetail ? "放回归档盒" : "抽出卡片查看详情")
-
-                    // Single Primary Action Button
-                    Button {
-                        scrollModel.stopImmediately()
-                        onPasteItem(item)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text("粘贴")
-                            Text("↩").font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
-                        }
-                    }
-                    .buttonStyle(FolioButtonStyle(prominence: .primary, height: 26, horizontalPadding: 10, cornerRadius: 7))
-
-                    Button {
-                        pendingDeleteItem = item
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                            .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
-                            .frame(width: 26, height: 26)
-                    }
-                    .buttonStyle(FolioButtonStyle(prominence: .secondary, height: 26, horizontalPadding: 0, cornerRadius: 7))
-                    .help("删除此卡片")
-                    .accessibilityLabel("删除此卡片")
-                }
+                faceActions(item, expanded: isExtractedDetail)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-
-            Divider().overlay(FolioTheme.hairline(for: colorScheme))
+            Rectangle().fill(FolioTheme.hairline(for: colorScheme).opacity(0.44)).frame(height: 0.5)
 
             // Pure Rich Body Canvas (stays steady in height; bottom smoothly reveals archival metadata instead of stretching!)
-            let metadataFooterHeight: CGFloat = 118
-            frontBody(item: item, markdownAvailable: markdownAvailable, isFastPreview: isFastPreview)
+            let metadataFooterHeight: CGFloat = 52
+            frontBody(item: item, grid: grid, markdownAvailable: markdownAvailable, isFastPreview: isFastPreview)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.bottom, max(0, bottomClearance - metadataFooterHeight * CGFloat(metadataReveal)))
 
             if metadataReveal > 0.01 {
                 extractedCardMetadataFooter(item: item)
                     .frame(height: metadataFooterHeight * CGFloat(metadataReveal), alignment: .top)
+                    .offset(y: reduceMotion ? 0 : 5 * CGFloat(1 - metadataReveal))
                     .clipped()
                     .opacity(metadataReveal)
+                    .allowsHitTesting(isExtractedDetail && metadataReveal > 0.9)
+                    .accessibilityHidden(!isExtractedDetail || metadataReveal < 0.9)
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
         .padding(.bottom, 10)
+        .background(shape.fill(FolioTheme.paperWash(item.kind.tint)))
         .background(shape.fill(FolioTheme.deckCardFill(continuousDepth: continuousDepth, for: colorScheme)))
         .overlay(
             shape.strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
         )
         .overlay(
             shape.strokeBorder(
-                FolioTheme.primaryAccent(for: colorScheme).opacity(0.46 * focusEmphasis),
-                lineWidth: 1.25
+                FolioTheme.sageAccent(for: colorScheme).opacity(0.22 * focusEmphasis),
+                lineWidth: 0.8
             )
         )
+        .overlay(shape.inset(by: 1).strokeBorder(FolioTheme.paperEdge(for: colorScheme), lineWidth: 0.8)
+            .allowsHitTesting(false))
         .shadow(
-            color: .black.opacity((colorScheme == .dark ? 0.28 : 0.07) * focusEmphasis),
-            radius: 10,
-            y: 3
+            color: .black.opacity((colorScheme == .dark ? 0.26 : 0.075) * focusEmphasis
+                                  + 0.035 * Double(elevation)),
+            radius: 7 + 9 * elevation,
+            y: 2 + 6 * elevation
         )
+    }
+
+    private func faceActions(_ item: ClipboardItem, expanded: Bool) -> some View {
+        let queued = pasteStack.contains(item.id)
+        let copied = copiedItemID == item.id
+        let locked = item.needsExplicitReveal
+        let legacy = store.isLegacyLocked(item)
+        let revealed = store.isRevealed(item)
+        return HStack(spacing: 6) {
+            if !locked {
+                PaperTool(symbol: queued ? "text.badge.checkmark" : "text.badge.plus",
+                          title: queued ? "移出顺序粘贴" : "加入顺序粘贴", emphasized: queued) {
+                    withAnimation(reduceMotion ? nil : ClipFlowMotion.selection) { pasteStack.toggle(item.id) }
+                }
+                PaperTool(symbol: copied ? "checkmark" : "doc.on.doc",
+                          title: copied ? "已复制" : "复制", emphasized: copied) {
+                    guard ClipFlowRuntime.shared.copyToClipboard(item) else { return }
+                    copyFeedback?.cancel()
+                    withAnimation(reduceMotion ? nil : ClipFlowMotion.press) { copiedItemID = item.id }
+                    copyFeedback = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_100_000_000)
+                        guard !Task.isCancelled, copiedItemID == item.id else { return }
+                        withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) { copiedItemID = nil }
+                    }
+                }
+            }
+            Menu {
+                Button(expanded ? "收回详情" : "查看详情") { openCardDetail(item) }
+                Button(item.pinned ? "取消置顶" : "置顶") {
+                    withAnimation(reduceMotion ? nil : ClipFlowMotion.pinBounce) { store.togglePin(item.id) }
+                }
+                if !locked && SnippetLibrary.canSave(item) {
+                    Button("存为片段") { store.requestSaveSnippet(fromItemID: item.id) }
+                }
+                if !locked && PlainTextPaste.canPasteAsPlainText(item) {
+                    Button(PlainTextPaste.pasteTitle) { ClipFlowRuntime.shared.pastePlainText(item) }
+                    Button(PlainTextPaste.copyTitle) { _ = ClipFlowRuntime.shared.copyPlainText(item) }
+                }
+                if !locked && ExcelInsertOffer.shouldOffer(item: item, bundleIDs: ExcelInsertContext.currentBundleIDs()) {
+                    Button(SpreadsheetShift.down.menuTitle) { ClipFlowRuntime.shared.insertIntoExcel(item, shift: .down) }
+                    Button(SpreadsheetShift.right.menuTitle) { ClipFlowRuntime.shared.insertIntoExcel(item, shift: .right) }
+                }
+                Divider()
+                Button("删除这条记录…", role: .destructive) { pendingDeleteItem = item }
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
+                    .frame(width: 26, height: 28).contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("更多操作").accessibilityLabel("更多卡片操作")
+
+            if locked {
+                Button {
+                    if legacy { store.requestReveal(item, importLegacy: true) }
+                    else { store.toggleReveal(item.id) }
+                } label: {
+                    Label(legacy ? "导入旧记录" : "显示内容", systemImage: legacy ? "lock.open" : "eye")
+                }
+                .buttonStyle(FolioButtonStyle(prominence: .tonalAccent, height: 30, horizontalPadding: 11))
+                .disabled(store.unlockingItemID != nil)
+            } else {
+                if item.isSensitive {
+                    PaperTool(symbol: revealed ? "eye.slash" : "eye", title: revealed ? "隐藏内容" : "显示内容") {
+                        store.toggleReveal(item.id)
+                    }
+                }
+                Button {
+                    scrollModel.stopImmediately()
+                    onPasteItem(item)
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("粘贴")
+                        Image(systemName: "return").font(.system(size: 10, weight: .semibold))
+                    }
+                }
+                .buttonStyle(FolioButtonStyle(prominence: .primary, height: 30, horizontalPadding: 13, cornerRadius: 9))
+                .accessibilityLabel("粘贴当前卡片")
+            }
+        }
     }
 
     /// Archival metadata footer revealed at the bottom of the card once extracted from the filing box.
     private func extractedCardMetadataFooter(item: ClipboardItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Divider().overlay(FolioTheme.hairline(for: colorScheme))
-
-            HStack(spacing: 5) {
-                Image(systemName: "info.circle")
-                    .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                Text("更多信息")
-                    .font(.system(size: ClipFlowType.meta, weight: .semibold))
+        let info = PaperRecordInfo(item: item, transient: store.transientPrivateIDs.contains(item.id))
+        return VStack(spacing: 8) {
+            FolioTheme.hairline(for: colorScheme).frame(height: 0.5)
+            HStack(spacing: 12) {
+                metadataColumn("隐私级别", value: item.privacy.label)
+                metadataColumn("存储方式", value: info.storage)
+                metadataColumn("保留策略", value: info.retention)
+                Button { openCardDetail(item) } label: {
+                    HStack(spacing: 5) {
+                        Text("收回").font(.system(size: 12, weight: .semibold))
+                        Text("Esc").font(.system(size: 10, weight: .medium))
+                    }
+                }
+                .buttonStyle(FolioButtonStyle(prominence: .tonalAccent, height: 30, horizontalPadding: 10))
+                .help("收回详情（Esc）")
+                .accessibilityLabel("收回卡片详情")
             }
-            .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
-
-            VStack(spacing: 7) {
-                metadataRow(label: "隐私级别", value: item.privacy.label)
-                metadataRow(label: "存储方式", value: item.localOnly ? "仅本地保存" : "普通本地历史")
-                metadataRow(label: "保留策略", value: item.autoExpire ? "复制 5 分钟后删除" : "手动清理")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(FolioTheme.recessedWell(for: colorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .padding(.bottom, 4)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func metadataRow(label: String, value: String) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: ClipFlowType.meta, weight: .medium))
+    private func metadataColumn(_ title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: ClipFlowType.mono))
                 .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
-            Spacer(minLength: 8)
-            Text(value)
-                .font(.system(size: ClipFlowType.meta, weight: .medium))
-                .foregroundStyle(Color.primary.opacity(0.88))
+            Text(value).font(.system(size: ClipFlowType.meta, weight: .medium))
+                .foregroundStyle(Color.primary.opacity(0.90))
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
     }
 
     private var unifiedContentWellColor: Color {
@@ -1001,14 +1036,21 @@ struct FolioTimeDeckView: View {
     }
 
     @ViewBuilder
-    private func frontBody(item: ClipboardItem, markdownAvailable: Bool, isFastPreview: Bool) -> some View {
-        let wellColor = unifiedContentWellColor
+    private func frontBody(item: ClipboardItem, grid: SpreadsheetPreviewGrid?, markdownAvailable: Bool, isFastPreview: Bool) -> some View {
+        let wellColor = item.isImage || grid != nil ? unifiedContentWellColor : FolioTheme.paperWell(code: item.kind == .code, scheme: colorScheme)
         let displayText = item.isImage ? "" : store.displayFullText(for: item)
         let preRendered: PreRenderedCode? = (!item.isImage && (!item.isSensitive || store.isRevealed(item)))
             ? DetailTextPrewarmer.shared.cached(for: item, text: displayText, language: codeLanguage, allowPartial: isFastPreview)
             : nil
 
-        if isFastPreview {
+        if item.isSensitive && !store.isRevealed(item) {
+            ProtectedPaperFace(item: item, store: store)
+        } else if let grid, grid.columnCount > 1 || grid.rows.count > 1 {
+            SpreadsheetGridView(grid: grid, style: .detail)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(wellColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        } else if isFastPreview {
             // Zero-WebView, zero-disk-decode O(1) RAM preview while scrubbing/gliding at 120Hz —
             // already uses pre-rendered Code syntax highlighting & Markdown/Table blocks so styles NEVER pop after scroll!
             if item.isImage {
@@ -1050,6 +1092,7 @@ struct FolioTimeDeckView: View {
                     .clipped()
             } else {
                 Text(String(displayText.prefix(800)))
+                    .foregroundStyle(FolioTheme.paperInk)
                     .font(.system(
                         size: item.kind == .code ? 12 : ClipFlowType.cardTitle,
                         weight: .regular,
@@ -1150,6 +1193,7 @@ struct FolioTimeDeckView: View {
 
                 SoftEdgeScrollView(showsEdgeEffects: false) {
                     Text(displayText)
+                        .foregroundStyle(FolioTheme.paperInk)
                         .font(.system(size: ClipFlowType.cardTitle, weight: .regular))
                         .lineSpacing(4)
                         .textSelection(.enabled)
@@ -1167,15 +1211,7 @@ struct FolioTimeDeckView: View {
 
     /// Fast zero-regex first-line extraction for 120Hz folder headers (avoids 3,000+ regex passes/sec).
     static func fastFirstLine(of text: String) -> String {
-        let prefix = text.prefix(180)
-        for line in prefix.split(whereSeparator: \.isNewline) {
-            var trimmed = line.drop(while: { $0 == " " || $0 == "\t" || $0 == "#" || $0 == ">" || $0 == "-" || $0 == "*" })
-            trimmed = trimmed.drop(while: { $0 == " " || $0 == "\t" })
-            if !trimmed.isEmpty {
-                return String(trimmed)
-            }
-        }
-        return ""
+        ClipboardCardSummary.plainFirstLine(of: String(text.prefix(180)))
     }
 
     /// Zero-allocation UTF-8 newline counter for metadata & scroll overflow checks.
@@ -1187,20 +1223,9 @@ struct FolioTimeDeckView: View {
         return count
     }
 
-    private func peekingTitle(for item: ClipboardItem) -> String {
-        if item.isSensitive && !store.isRevealed(item) {
-            return "受保护敏感内容 •••"
-        }
-        if item.isImage {
-            return item.title
-        }
-        let summary = Self.fastFirstLine(of: store.displayFullText(for: item))
-        return summary.isEmpty ? item.title : summary
-    }
-
     private func frontTitle(for item: ClipboardItem) -> String {
         if item.isSensitive && !store.isRevealed(item) {
-            return "受保护的敏感记录"
+            return "受保护的记录"
         }
         if item.isImage {
             return item.title
@@ -1209,10 +1234,13 @@ struct FolioTimeDeckView: View {
         return summary.isEmpty ? item.title : summary
     }
 
-    private func cardMetadata(for item: ClipboardItem) -> String {
-        var parts = [item.sourceApp, item.timeLabel]
+    private func cardMetadata(for item: ClipboardItem, sourceHeading: Bool) -> String {
+        var parts = sourceHeading ? [item.timeLabel] : [item.sourceApp, item.timeLabel]
+        if item.isSensitive && !store.isRevealed(item) {
+            return parts.joined(separator: " · ")
+        }
         if let dim = item.imageDimensionText {
-            parts.append(dim)
+            if !item.title.contains(dim) { parts.append(dim) }
         } else if !item.isImage {
             let lineCount = Self.fastLineCount(of: item.fullText)
             if lineCount > 1 {
@@ -1235,27 +1263,26 @@ private struct PeekingFolderCardView: View, Equatable {
     let depthStep: Int
     let shortcutIndex: Int
     let isFrontFolder: Bool
+    let tabHeight: CGFloat
     let isHovered: Bool
     let isRevealed: Bool
     let wellColor: Color
     let action: () -> Void
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.item.id == rhs.item.id
-            && lhs.item.pinned == rhs.item.pinned
-            && lhs.item.autoExpire == rhs.item.autoExpire
-            && lhs.item.expiresAt == rhs.item.expiresAt
+        lhs.item == rhs.item
             && lhs.colorScheme == rhs.colorScheme
             && lhs.depthStep == rhs.depthStep
             && lhs.shortcutIndex == rhs.shortcutIndex
             && lhs.isFrontFolder == rhs.isFrontFolder
+            && lhs.tabHeight == rhs.tabHeight
             && lhs.isHovered == rhs.isHovered
             && lhs.isRevealed == rhs.isRevealed
     }
 
     private var titleText: String {
         if item.isSensitive && !isRevealed {
-            return "受保护敏感内容 •••"
+            return "受保护的记录"
         }
         if item.isImage {
             return item.title
@@ -1295,19 +1322,22 @@ private struct PeekingFolderCardView: View, Equatable {
                             .lineLimit(1)
                     }
 
-                    Image(systemName: item.kind.symbolName)
-                        .font(.system(size: ClipFlowType.mono, weight: .medium))
-                        .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                    // Use the stored label on moving tabs. Parsing a workbook here would
+                    // repeat the active sheet's work for each neighbouring card.
+                    Image(systemName: !item.isSensitive && item.labels.contains(SpreadsheetPreview.tableLabel)
+                          ? "tablecells" : item.kind.symbolName)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(item.kind.labelColor(for: colorScheme))
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 25)
+                .frame(height: tabHeight)
 
                 // Always mounted inside the card body so the content box translates rigidly 1:1 with the card.
                 let previewLine = item.isImage
                     ? (item.imageDimensionText ?? "图片内容")
                     : (item.isSensitive && !isRevealed ? "••••••••" : store.displaySnippet(for: item))
                 Group {
-                    if item.isImage, let thumb = store.cachedImagePreview(for: item) {
+                    if item.isImage, (!item.isSensitive || isRevealed), let thumb = store.cachedImagePreview(for: item) {
                         // Use Color.clear.overlay so ultra-wide panoramic images (e.g. 1174x188) NEVER
                         // expand the card's VStack horizontally beyond cardWidth.
                         Color.clear
@@ -1346,11 +1376,12 @@ private struct PeekingFolderCardView: View, Equatable {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.horizontal, 10)
-                .padding(.top, 3)
+                .padding(.top, 8)
 
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(shape.fill(FolioTheme.paperWash(item.kind.tint)))
             .background(shape.fill(FolioTheme.deckCardFill(continuousDepth: continuousDepth, for: colorScheme)))
             .clipShape(shape)
             .overlay(
@@ -1468,40 +1499,32 @@ struct FolioTimeDialView: View {
         let label: String
     }
 
+    private static func anchorIndices(count: Int) -> [Int] {
+        guard count > 1 else { return count == 1 ? [0] : [] }
+        if count <= 4 { return Array(0..<count) }
+        return [0, count / 3, 2 * count / 3, count - 1]
+    }
+
     /// Deduplicates adjacent identical relative-time strings (e.g. repeated "2秒前") by
     /// falling back to ordinal index markers (`#4`, `#7`) so every tick anchor adds clarity.
     static func buildAnchors(for items: [ClipboardItem]) -> [TimeAnchor] {
-        guard items.count > 1 else {
-            return [TimeAnchor(fraction: 0, index: 0, label: "现在")]
-        }
-        let maxIdx = items.count - 1
-        let rawIndices = [0, max(1, items.count / 3), max(1, (items.count * 2) / 3), maxIdx]
-        var uniqueIndices: [Int] = []
-        for idx in rawIndices {
-            let clamped = min(max(0, idx), maxIdx)
-            if !uniqueIndices.contains(clamped) {
-                uniqueIndices.append(clamped)
-            }
-        }
-
+        let maxIdx = max(1, items.count - 1)
+        let uniqueIndices = anchorIndices(count: items.count)
         var result: [TimeAnchor] = []
         var usedLabels: Set<String> = []
-        for (pos, idx) in uniqueIndices.enumerated() {
+        let now = Date()
+        for idx in uniqueIndices {
             let fraction = CGFloat(idx) / CGFloat(maxIdx)
-            let label: String
-            if pos == 0 {
-                label = "现在"
-                usedLabels.insert("现在")
-                usedLabels.insert("刚刚")
+            let item = items[idx]
+            let candidate: String
+            if item.pinned {
+                candidate = "置顶"
+            } else if abs(now.timeIntervalSince(item.captureTimestamp)) < 60 {
+                candidate = "现在"
             } else {
-                let candidate = items[idx].timeLabel
-                if !candidate.isEmpty && !usedLabels.contains(candidate) {
-                    label = candidate
-                    usedLabels.insert(candidate)
-                } else {
-                    label = "#\(idx + 1)"
-                }
+                candidate = item.timeLabel
             }
+            let label = usedLabels.insert(candidate).inserted ? candidate : "#\(idx + 1)"
             result.append(TimeAnchor(fraction: fraction, index: idx, label: label))
         }
         return result
@@ -1509,6 +1532,22 @@ struct FolioTimeDialView: View {
 
     private var anchors: [TimeAnchor] {
         cachedAnchors.isEmpty ? Self.buildAnchors(for: items) : cachedAnchors
+    }
+
+    /// A pin or recopy can change a tick without changing the head or list length.
+    private struct AnchorSample: Equatable {
+        let index: Int
+        let id: UUID
+        let captured: Date
+        let pinned: Bool
+    }
+
+    private var anchorSamples: [AnchorSample] {
+        guard !items.isEmpty else { return [] }
+        return Self.anchorIndices(count: items.count).map { index in
+            let row = items[index]
+            return AnchorSample(index: index, id: row.id, captured: row.captureTimestamp, pinned: row.pinned)
+        }
     }
 
     private func refreshAnchors() {
@@ -1522,16 +1561,18 @@ struct FolioTimeDialView: View {
             let normalizedProgress = items.count > 1
                 ? min(1, max(0, progress / CGFloat(items.count - 1)))
                 : 0
-            // Top = newest ("现在", #01); Bottom = oldest (#N).
+            // Respect the filtered order: pinned items precede the newest unpinned ones.
             // Matches downward finger/wheel motion pulling rear cards down & moving the bead down in unison!
             let beadY = insetY + normalizedProgress * trackHeight
             let accent = FolioTheme.sageAccent(for: colorScheme)
             let showsBadge = isScrubbing || showsScrollBadge || isBeadHovered
+            let labels = anchors.filter { !$0.label.hasPrefix("#") || $0.index == items.count - 1 }
+            let coveredIndex = labels.first { abs($0.fraction - normalizedProgress) * trackHeight < 21 }?.index
 
             ZStack(alignment: .topLeading) {
                 // Ruler ticks drawn cleanly on Canvas
                 Canvas { context, size in
-                    let tickCount = 28
+                    let tickCount = max(1, min(items.count - 1, 36))
                     let usable = max(1, size.height - insetY * 2)
                     let tickColor = colorScheme == .dark ? Color.white.opacity(0.20) : Color.black.opacity(0.18)
                     let majorColor = colorScheme == .dark ? Color.white.opacity(0.42) : Color.black.opacity(0.35)
@@ -1541,10 +1582,15 @@ struct FolioTimeDialView: View {
                     spinePath.addLine(to: CGPoint(x: 9, y: size.height - insetY))
                     context.stroke(spinePath, with: .color(tickColor), lineWidth: 1)
 
+                    var visited = Path()
+                    visited.move(to: CGPoint(x: 9, y: insetY))
+                    visited.addLine(to: CGPoint(x: 9, y: beadY))
+                    context.stroke(visited, with: .color(accent.opacity(0.66)), lineWidth: 1.5)
+
                     for i in 0...tickCount {
                         let f = CGFloat(i) / CGFloat(tickCount)
                         let y = insetY + f * usable
-                        let isMajor = i % 7 == 0
+                        let isMajor = i == 0 || i == tickCount || i % 6 == 0
                         var tick = Path()
                         tick.move(to: CGPoint(x: isMajor ? 3 : 6, y: y))
                         tick.addLine(to: CGPoint(x: isMajor ? 15 : 12, y: y))
@@ -1553,16 +1599,18 @@ struct FolioTimeDialView: View {
                 }
 
                 // Flush-right deduplicated Time Anchor Labels matching outer container edge
-                ForEach(Array(anchors.enumerated()), id: \.offset) { _, anchor in
-                    let isNearActive = abs(anchor.index - selectedIndex) == 0
+                ForEach(labels, id: \.index) { anchor in
+                    let isNearActive = anchor.index == selectedIndex
+                    let obscured = showsBadge && coveredIndex == anchor.index
                     Text(anchor.label)
                         .font(.system(size: ClipFlowType.mono, weight: isNearActive ? .semibold : .medium, design: anchor.label.hasPrefix("#") ? .monospaced : .default))
                         .foregroundStyle(isNearActive ? accent : ClipFlowPalette.secondaryText(for: colorScheme))
                         .lineLimit(1)
                         .frame(width: proxy.size.width - 18, alignment: .trailing)
                         .position(x: 18 + (proxy.size.width - 18) / 2, y: insetY + anchor.fraction * trackHeight)
-                        .opacity(showsBadge ? 0.36 : 1)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showsBadge)
+                        .opacity(obscured ? 0 : 1)
+                        // The number and time share one line. Never crossfade two strings there.
+                        .animation(nil, value: obscured)
                 }
 
                 // Floating rank badge beside the green bead: visible while scrolling/scrubbing or hovering the green bead,
@@ -1572,13 +1620,13 @@ struct FolioTimeDialView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(accent, in: Capsule(style: .continuous))
+                    .background(FolioTheme.primaryAccent(for: colorScheme), in: Capsule(style: .continuous))
                     .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.14), radius: 3, y: 1)
                     .position(x: 18 + (proxy.size.width - 18) / 2, y: beadY)
                     .opacity(showsBadge ? 1 : 0)
                     .scaleEffect(showsBadge ? 1.0 : 0.88)
                     .allowsHitTesting(false)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showsBadge)
+                    .animation(reduceMotion || coveredIndex != nil ? nil : .easeOut(duration: 0.16), value: showsBadge)
 
                 // Active Bead Indicator
                 Circle()
@@ -1616,13 +1664,17 @@ struct FolioTimeDialView: View {
             .help("拖动或点击时间尺快速定位卡片")
         }
         .padding(.vertical, 6)
+        .background {
+            // Keep the relative ticks current even if no copies arrive while the deck is open.
+            TimelineView(.everyMinute) { tick in
+                Color.clear.onChangeBackward(of: tick.date) { refreshAnchors() }
+            }
+            .allowsHitTesting(false).accessibilityHidden(true)
+        }
         .onAppear {
             refreshAnchors()
         }
-        .onChangeBackward(of: items.count) {
-            refreshAnchors()
-        }
-        .onChangeBackward(of: items.first?.id) {
+        .onChangeBackward(of: anchorSamples) {
             refreshAnchors()
         }
         .onChangeBackward(of: isScrolling) {
@@ -1903,7 +1955,8 @@ final class FolioDeckScrollMonitorView: NSView {
         let dominantDelta = isHorizontalGesture ? event.scrollingDeltaX : event.scrollingDeltaY
 
         // Yield vertical scroll to an overflowing inner text/code scroll container or zoomed image.
-        if !isHorizontalGesture, shouldYieldToInnerScroll(at: event.locationInWindow, deltaY: event.scrollingDeltaY, in: window) {
+        if shouldYieldToInnerScroll(at: event.locationInWindow, horizontal: isHorizontalGesture,
+                                   deltaY: event.scrollingDeltaY, in: window) {
             return false
         }
 
@@ -1943,9 +1996,12 @@ final class FolioDeckScrollMonitorView: NSView {
         return true
     }
 
-    private func shouldYieldToInnerScroll(at windowPoint: NSPoint, deltaY: CGFloat, in window: NSWindow) -> Bool {
+    private func shouldYieldToInnerScroll(at windowPoint: NSPoint, horizontal: Bool,
+                                         deltaY: CGFloat, in window: NSWindow) -> Bool {
+        // hitTest takes a point in the superview. Converting into a flipped SwiftUI
+        // host instead would mirror the pointer across the centre of the window.
         guard let contentView = window.contentView,
-              let hit = contentView.hitTest(contentView.convert(windowPoint, from: nil)) else {
+              let hit = contentView.hitTest(contentView.superview?.convert(windowPoint, from: nil) ?? windowPoint) else {
             return false
         }
 
@@ -1955,9 +2011,14 @@ final class FolioDeckScrollMonitorView: NSView {
                 return true
             }
             if String(describing: type(of: view)).contains("WKWebView") {
-                return activeWebContentMayOverflow
+                return !horizontal && activeWebContentMayOverflow
             }
             if let scrollView = view as? NSScrollView, let document = scrollView.documentView {
+                if horizontal {
+                    // A sideways swipe at either end of a wide table still belongs to
+                    // that table. Its momentum must never turn the next card.
+                    return document.bounds.width > scrollView.contentView.bounds.width + 2
+                }
                 let clipHeight = scrollView.contentView.bounds.height
                 let docHeight = document.bounds.height
                 guard docHeight > clipHeight + 2 else { return false }

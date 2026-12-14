@@ -13,11 +13,14 @@ final class CarouselHoverState: ObservableObject {
 @MainActor
 final class QuickPasteFanProxy {
     weak var monitor: CarouselPointerMonitorView?
+    #if DEBUG
+    weak var motionProbe: PaperFanMotion?
+    #endif
     var activeCardID: (() -> UUID?)?
 
     func sourceAnchor(for itemID: UUID) -> InspectorSourceAnchor? {
         guard let rect = monitor?.cardRectInWindow(for: itemID) else { return nil }
-        return InspectorSourceAnchor(rectInWindow: rect)
+        return InspectorSourceAnchor(rectInWindow: rect, fanRestingRect: monitor?.restingCardRectInWindow())
     }
 }
 
@@ -41,6 +44,20 @@ final class CarouselScrollModel: ObservableObject {
 
     var nearestIndex: Int {
         Int(round(progress))
+    }
+
+    /// The selected ID can move during an in-flight spring, including back to its
+    /// starting cell. Replacing the old completion prevents a stale wheel commit.
+    func followSelection(index: Int, count: Int, immediate: Bool) {
+        let target = min(max(0, index), max(0, count - 1))
+        if immediate || abs(progress - CGFloat(target)) > 8 {
+            jump(to: target)
+            return
+        }
+        if targetIndex == CGFloat(target), settleCallback == nil { return }
+        guard isInteracting || abs(progress - CGFloat(target)) > 0.001 else { return }
+        ignoringMomentumTail = true
+        animateTo(index: target, maxIndex: count - 1, reduceMotion: false)
     }
 
     func beginNewTouch() {
@@ -254,12 +271,7 @@ final class CarouselScrollModel: ObservableObject {
         lastFrameTimestamp = now
 
         // Exact analytical critically-damped spring (zero overshoot, unconditionally stable at any FPS)
-        let omega: CGFloat = 19.0
-        let disp = progress - target
-        let decay = exp(-omega * dt)
-        let c2 = velocity + omega * disp
-        let newDisp = (disp + c2 * dt) * decay
-        let newVel = (velocity - omega * c2 * dt) * decay
+        let (newDisp, newVel) = PaperMotion.springStep(distance: progress - target, velocity: velocity, dt: dt)
 
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
@@ -345,23 +357,12 @@ struct QuickPasteFanDeckView: View {
         return min(max(0, scrollModel.nearestIndex), items.count - 1)
     }
 
-    /// Continuous focus position: tracks hovered card when idle, or tracks `scrollModel.progress` during scroll.
-    private var continuousFocusPos: CGFloat {
-        if !scrollModel.isInteracting,
-           let hovered = hoverState.hoveredID,
-           let idx = items.firstIndex(where: { $0.id == hovered }) {
-            return CGFloat(idx)
-        }
-        return scrollModel.progress
-    }
+    @StateObject private var paperMotion = PaperFanMotion()
 
-    private var discreteFocusedIndex: Int {
-        if !scrollModel.isInteracting,
-           let hovered = hoverState.hoveredID,
-           let idx = items.firstIndex(where: { $0.id == hovered }) {
-            return idx
-        }
-        return activeCenterIndex
+    private var hoverOffset: CGFloat {
+        guard !scrollModel.isInteracting, let hovered = hoverState.hoveredID,
+              let i = items.firstIndex(where: { $0.id == hovered }) else { return 0 }
+        return CGFloat(i) - scrollModel.progress
     }
 
     private struct WindowEntry: Identifiable {
@@ -370,27 +371,29 @@ struct QuickPasteFanDeckView: View {
         var id: UUID { item.id }
     }
 
-    /// Pre-mount [-4, +4] around active center so incoming cards are already Metal-cached before entering view.
+    /// A fourth neighbour stays beyond the 2.90 fade limit even at the half-step.
+    /// The third neighbour is mounted before it can become visible.
     private var visibleEntries: [WindowEntry] {
         guard !items.isEmpty else { return [] }
         let anchor = activeCenterIndex
-        let low = max(0, anchor - 4)
-        let high = min(items.count - 1, anchor + 4)
+        let low = max(0, anchor - 3)
+        let high = min(items.count - 1, anchor + 3)
         return (low...high).map { WindowEntry(index: $0, item: items[$0]) }
     }
 
-    private static let focusWaveAnimation = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.16)
 
     var body: some View {
         VStack(spacing: 10) {
             GeometryReader { proxy in
                 let cardWidth: CGFloat = min(188, max(168, proxy.size.width * 0.30))
                 let cardHeight: CGFloat = min(256, max(214, proxy.size.height - 46))
-                let innerOffset = cardWidth * 0.625 // ~118pt
-                let outerOffset = cardWidth * 1.035 // ~195pt
+                let innerOffset = cardWidth * 0.665
+                let outerOffset = cardWidth * 1.015
                 let progress = scrollModel.progress
-                let focusPos = continuousFocusPos
-                let focusedIdx = discreteFocusedIndex
+                let focusOffset = scrollModel.isInteracting ? 0 : paperMotion.focus
+                let focusPos = progress + focusOffset
+                let focusedIdx = Int(focusPos.rounded())
+                let opening = paperMotion.opening
 
                 ZStack {
                     ForEach(visibleEntries) { entry in
@@ -399,13 +402,11 @@ struct QuickPasteFanDeckView: View {
                         let focusDelta = CGFloat(entry.index) - focusPos
                         let focusDist = abs(focusDelta)
                         // Continuous focus bloom (0...1) so focus border & Paste pill glide in smoothly as card centers!
-                        let focusEmphasis: Double = max(0, min(1, Double(1.0 - focusDist * 2.8)))
+                        let focusEmphasis = Double(PaperMotion.smooth(1 - focusDist * 2.8))
                         let isInteractiveFocus = entry.index == focusedIdx && focusDist < 0.35
 
-                        let xOffset = Self.interpolatedX(slotDelta: slotDelta, inner: innerOffset, outer: outerOffset)
-                        let yOffset = reduceMotion ? 0 : Self.interpolatedY(focusDist: focusDist)
-                        let arcAngle = reduceMotion ? 0 : Self.interpolatedAngle(focusDelta: focusDelta)
-                        let cardScale = Self.interpolatedScale(focusDist: focusDist)
+                        let pose = PaperFanPose(slot: slotDelta, focus: focusOffset, inner: innerOffset,
+                                                outer: outerOffset, opening: opening, reduced: reduceMotion)
                         let cardVisibleOpacity = Self.interpolatedVisibility(absSlot: absSlot)
                         let zOrder = 60.0 - Double(focusDist) * 10.0
 
@@ -442,16 +443,13 @@ struct QuickPasteFanDeckView: View {
                             },
                             onCopy: { _ = ClipFlowRuntime.shared.copyToClipboard(entry.item) }
                         )
-                        .scaleEffect(cardScale)
-                        .rotationEffect(.degrees(arcAngle), anchor: .bottom)
+                        .scaleEffect(pose.scale)
+                        .rotationEffect(.degrees(pose.degrees), anchor: .bottom)
                         .opacity(cardVisibleOpacity)
-                        .offset(x: xOffset, y: yOffset)
+                        .offset(x: pose.x, y: pose.y)
                         .zIndex(zOrder)
                         .allowsHitTesting(absSlot <= 2.35)
-                        .animation(
-                            (reduceMotion || scrollModel.isInteracting) ? nil : Self.focusWaveAnimation,
-                            value: hoverState.hoveredID
-                        )
+                        .accessibilityHidden(absSlot > 2.35)
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height, alignment: .center)
@@ -468,7 +466,8 @@ struct QuickPasteFanDeckView: View {
                         innerOffset: innerOffset,
                         outerOffset: outerOffset,
                         reduceMotion: reduceMotion,
-                        focusedSlotDelta: isBlocked ? 0 : (focusPos - progress),
+                        opening: opening,
+                        focusedSlotDelta: focusOffset,
                         focusedTargetID: isBlocked ? nil : (items.indices.contains(focusedIdx) ? items[focusedIdx].id : nil),
                         hoveredID: hoverState.hoveredID,
                         isInteracting: scrollModel.isInteracting,
@@ -540,31 +539,54 @@ struct QuickPasteFanDeckView: View {
         }
         .onAppear {
             scrollModel.jump(to: selectionIndex)
+            #if DEBUG
+            fanProxy?.motionProbe = paperMotion
+            #endif
+            paperMotion.present(reduced: reduceMotion)
             store.prewarmQuickPasteAssets(around: selectionIndex, limit: 10, in: items)
+        }
+        .onDisappear {
+            paperMotion.stop()
+            scrollModel.stopImmediately()
+        }
+        .onChangeBackward(of: hoverState.hoveredID) {
+            paperMotion.target(hoverOffset, reduced: reduceMotion || scrollModel.isInteracting)
+        }
+        .onChangeBackward(of: reduceMotion) {
+            paperMotion.target(hoverOffset, reduced: reduceMotion)
+        }
+        .onChangeBackward(of: scrollModel.isInteracting) {
+            if scrollModel.isInteracting {
+                hoverState.hoveredID = nil
+                paperMotion.target(0, reduced: true)
+            }
         }
         .onChangeBackward(of: activeCenterIndex) {
             store.prewarmQuickPasteAssets(around: activeCenterIndex, limit: 12, in: items)
         }
         .onChangeBackward(of: isBlocked) {
-            if isBlocked, scrollModel.isInteracting {
-                let settled = activeCenterIndex
-                scrollModel.jump(to: settled)
-                commitCenter(index: settled)
-            }
-        }
-        .onChangeBackward(of: selection.itemID) {
-            let idx = selectionIndex
-            if !scrollModel.isInteracting, Int(round(scrollModel.progress)) != idx {
-                scrollModel.animateTo(index: idx, maxIndex: max(0, items.count - 1), reduceMotion: reduceMotion)
+            if isBlocked {
+                // The inspected wing becomes the new centre. Its old offset would
+                // otherwise lift the next wing when the drawer closes.
+                hoverState.hoveredID = nil
+                paperMotion.target(0, reduced: true)
+                scrollModel.jump(to: selectionIndex)
+            } else {
+                scrollModel.followSelection(index: selectionIndex, count: items.count, immediate: reduceMotion)
             }
         }
         .onChangeBackward(of: selectionIndex) {
-            let idx = selectionIndex
-            if !scrollModel.isInteracting, Int(round(scrollModel.progress)) != idx {
-                scrollModel.animateTo(index: idx, maxIndex: max(0, items.count - 1), reduceMotion: reduceMotion)
-            }
+            // Reordering a pinned item need not change the count. Keep the same
+            // sheet under the inspector so there is no second glide after closing.
+            scrollModel.followSelection(index: selectionIndex, count: items.count, immediate: isBlocked || reduceMotion)
+        }
+        .onReceive(selection.revealRequests) { id in
+            guard !isBlocked, let index = items.firstIndex(where: { $0.id == id }) else { return }
+            scrollModel.followSelection(index: index, count: items.count, immediate: reduceMotion)
         }
         .onChangeBackward(of: items.count) {
+            hoverState.hoveredID = nil
+            paperMotion.target(0, reduced: true)
             let clamped = min(max(0, selectionIndex), max(0, items.count - 1))
             scrollModel.jump(to: clamped)
         }
@@ -592,9 +614,9 @@ struct QuickPasteFanDeckView: View {
 
     static func interpolatedY(focusDist d: CGFloat) -> CGFloat {
         if d <= 1 {
-            return lerp(-10, 10, d)
+            return lerp(-10, 7, PaperMotion.smooth(d))
         } else if d <= 2 {
-            return lerp(10, 24, d - 1)
+            return lerp(7, 24, d - 1)
         } else {
             return lerp(24, 32, min(d - 2, 1))
         }
@@ -614,17 +636,17 @@ struct QuickPasteFanDeckView: View {
         let sign: Double = d >= 0 ? 1 : -1
         let a = Double(abs(d))
         if a <= 1 {
-            return sign * (4.5 * a)
+            return sign * (5.8 * a)
         } else if a <= 2 {
-            return sign * (4.5 + 4.0 * (a - 1))
+            return sign * (5.8 + 4.8 * (a - 1))
         } else {
-            return sign * (8.5 - 2.0 * min(a - 2, 1))
+            return sign * (10.6 - 2.0 * min(a - 2, 1))
         }
     }
 
     static func interpolatedVisibility(absSlot d: CGFloat) -> Double {
-        // Keep every visible card 100% solid opaque; only hide once fully tucked behind the ±2 wing!
-        d <= 2.65 ? 1.0 : 0.0
+        // Fade only the tucked leaf, outside the interactive range.
+        1 - Double(PaperMotion.smooth((d - 2.35) / 0.55))
     }
 
     static func interpolatedContentOpacity(focusDist d: CGFloat) -> Double {
@@ -640,7 +662,7 @@ struct QuickPasteFanDeckView: View {
     private func cardPreviewText(for item: ClipboardItem) -> String {
         guard !item.isImage else { return "" }
         if item.isSensitive && !store.isRevealed(item) {
-            return store.displaySnippet(for: item)
+            return ""
         }
         return String(store.displayFullText(for: item).prefix(320))
     }
@@ -653,6 +675,7 @@ struct QuickPasteFanDeckView: View {
     }
 
     private func toggleQueue(itemID: UUID) {
+        guard pasteStack.contains(itemID) || store.item(withID: itemID)?.needsExplicitReveal == false else { return }
         scrollModel.stopImmediately()
         withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
             pasteStack.toggle(itemID)
@@ -695,6 +718,29 @@ struct QuickPasteFanDeckView: View {
                 floatingPagerPill
             }
 
+            if items.indices.contains(activeCenterIndex) {
+                let item = items[activeCenterIndex]
+                Button {
+                    scrollModel.jump(to: activeCenterIndex)
+                    onInspect(item, fanProxy?.sourceAnchor(for: item.id))
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "space").accessibilityHidden(true)
+                        Text("详情")
+                    }
+                    .font(.system(size: ClipFlowType.meta, weight: .medium))
+                    .padding(.horizontal, 10).frame(height: 26)
+                    .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                    .background(FolioTheme.folioPage(for: colorScheme), in: Capsule())
+                    .overlay(Capsule().strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1))
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.09), radius: 6, y: 2)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(FanControlStyle())
+                .help("查看当前卡片详情（空格）")
+                .accessibilityLabel("查看第 \(activeCenterIndex + 1) 张卡片详情")
+            }
+
             FloatingDockIconButton(
                 systemName: "rectangle.stack",
                 isActive: false,
@@ -707,9 +753,8 @@ struct QuickPasteFanDeckView: View {
     }
 
     private var floatingPagerPill: some View {
-        let accent = FolioTheme.primaryAccent(for: colorScheme)
         let currentIdx = activeCenterIndex
-        let dotCount = min(items.count, 7)
+        let dotCount = min(items.count, 9)
         let activeDot = items.count <= 7
             ? currentIdx
             : Int(round(Double(currentIdx) / Double(max(items.count - 1, 1)) * Double(dotCount - 1)))
@@ -721,21 +766,25 @@ struct QuickPasteFanDeckView: View {
                 Image(systemName: "chevron.left")
                     .font(.system(size: ClipFlowType.mono, weight: .semibold))
                     .foregroundStyle(currentIdx == 0 ? Color.secondary.opacity(0.35) : ClipFlowPalette.secondaryText(for: colorScheme))
-                    .frame(width: 18, height: 18)
+                    .frame(width: 24, height: 26)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FanControlStyle(available: currentIdx > 0))
             .disabled(currentIdx == 0)
+            .accessibilityLabel("上一张卡片")
             .help("上一张 (←)")
 
             HStack(spacing: 4) {
                 ForEach(0..<dotCount, id: \.self) { dot in
                     Capsule()
-                        .fill(dot == activeDot ? accent : FolioTheme.strongHairline(for: colorScheme).opacity(0.55))
-                        .frame(width: dot == activeDot ? 12 : 4.5, height: 4.5)
+                        .fill(dot == activeDot ? FolioTheme.sageAccent(for: colorScheme) : FolioTheme.strongHairline(for: colorScheme))
+                        .frame(width: 3, height: 11)
+                        .scaleEffect(y: dot == activeDot ? 1 : 0.42)
+                        .opacity(dot == activeDot ? 1 : 0.68)
                 }
             }
             .animation(reduceMotion ? nil : ClipFlowMotion.selection, value: activeDot)
+            .accessibilityHidden(true)
 
             Text(String(format: "%02d / %02d", currentIdx + 1, items.count))
                 .font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
@@ -748,11 +797,12 @@ struct QuickPasteFanDeckView: View {
                 Image(systemName: "chevron.right")
                     .font(.system(size: ClipFlowType.mono, weight: .semibold))
                     .foregroundStyle(currentIdx >= items.count - 1 ? Color.secondary.opacity(0.35) : ClipFlowPalette.secondaryText(for: colorScheme))
-                    .frame(width: 18, height: 18)
+                    .frame(width: 24, height: 26)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FanControlStyle(available: currentIdx < items.count - 1))
             .disabled(currentIdx >= items.count - 1)
+            .accessibilityLabel("下一张卡片")
             .help("下一张 (→)")
         }
         .padding(.horizontal, 10)
@@ -766,6 +816,35 @@ struct QuickPasteFanDeckView: View {
                 .strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
         )
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.28 : 0.09), radius: 6, y: 2)
+    }
+}
+
+/// Use a short, standalone first line once, as a heading. Leave code and URLs intact.
+struct PaperFanText: Equatable {
+    let heading: String?
+    let body: String
+
+    init(text: String, kind: ClipboardKind) {
+        if kind == .text, let newline = text.firstIndex(where: \.isNewline) {
+            let first = text[..<newline].trimmingCharacters(in: .whitespaces)
+            let rest = text[text.index(after: newline)...].drop(while: \.isNewline)
+            let title = ClipboardCardSummary.readableLine(first[...], removeListMarker: false)
+            if !title.isEmpty, title.count <= 18, !rest.isEmpty {
+                heading = title
+                if first.hasPrefix("#") && first != title && !rest.contains("```") {
+                    body = rest.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map {
+                        let bullet = $0.hasPrefix("- ") || $0.hasPrefix("* ")
+                        let line = ClipboardCardSummary.readableLine($0, removeListMarker: bullet)
+                        return bullet ? "• " + line : line
+                    }.joined(separator: "\n")
+                } else {
+                    body = String(rest)
+                }
+                return
+            }
+        }
+        heading = nil
+        body = text
     }
 }
 
@@ -801,7 +880,7 @@ private struct BakedCarouselCardShell: View, Equatable {
             HStack(spacing: 5) {
                 AppIconBadgeView(item: item, size: 16)
                 Text(item.sourceApp)
-                    .font(.system(size: ClipFlowType.mono, weight: .medium))
+                    .font(.system(size: ClipFlowType.meta, weight: .medium))
                     .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
                     .lineLimit(1)
                 if item.pinned {
@@ -815,21 +894,34 @@ private struct BakedCarouselCardShell: View, Equatable {
                 }
             }
 
-            HStack(spacing: 5) {
-                Text(item.isSensitive && !isRevealed ? "受保护敏感记录" : item.title)
-                    .font(.system(size: ClipFlowType.body, weight: .semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 2)
-                Text(item.kind.label)
-                    .font(.system(size: ClipFlowType.mono, weight: .semibold))
-                    .foregroundStyle(item.kind.labelColor(for: colorScheme))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(item.kind.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .fixedSize()
-            }
-
-            if item.isImage {
+            if item.isSensitive && !isRevealed {
+                VStack(spacing: 9) {
+                    Spacer(minLength: 0)
+                    ZStack {
+                        ForEach(0..<3, id: \.self) { layer in
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(FolioTheme.deckCardFill(depth: 2 - layer, for: colorScheme))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(FolioTheme.hairline(for: colorScheme)))
+                                .frame(width: 48, height: 34)
+                                .rotationEffect(.degrees(Double(layer - 1) * 12))
+                                .offset(x: CGFloat(layer - 1) * 6, y: CGFloat(layer - 1) * 2)
+                        }
+                        Image(systemName: "lock.fill").font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
+                    }
+                    .frame(height: 54)
+                    Text("内容已隐藏").font(.system(size: 14, weight: .semibold))
+                    Text(item.needsExplicitReveal ? "在活页夹中查看" : "敏感记录 · 仅存本机")
+                        .font(.system(size: 11)).foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(FolioTheme.recessedWell(for: colorScheme).opacity(0.52), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("受保护记录，内容已隐藏")
+            } else if item.isImage {
+                Text(item.imageDimensionText ?? item.kind.label)
+                    .font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 ClipThumbnailView(
                     store: store,
                     item: item,
@@ -844,20 +936,43 @@ private struct BakedCarouselCardShell: View, Equatable {
                 .clipped()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
-                Text(previewText)
-                    .font(.system(size: item.kind == .code ? ClipFlowType.mono : ClipFlowType.meta,
-                                  weight: .regular,
-                                  design: item.kind == .code ? .monospaced : .default))
-                    .foregroundStyle(Color.primary.opacity(0.84))
-                    .lineSpacing(3)
-                    .lineLimit(9)
-                    .multilineTextAlignment(.leading)
-                    .padding(9)
+                let grid = SpreadsheetPreview.grid(for: item)
+                let table = grid.map { $0.columnCount > 1 || $0.rows.count > 1 } ?? false
+                let preview = PaperFanText(text: previewText, kind: item.kind)
+                HStack(spacing: 6) {
+                    Image(systemName: table ? "tablecells" : item.kind.symbolName)
+                        .font(.system(size: 11, weight: .medium))
+                    Text(table ? SpreadsheetPreview.tableLabel : item.kind.label)
+                        .font(.system(size: ClipFlowType.meta, weight: .semibold))
+                    Rectangle().frame(height: 0.75).opacity(0.27)
+                }
+                .foregroundStyle(item.kind.labelColor(for: colorScheme))
+                .fixedSize(horizontal: false, vertical: true)
+                if let grid, table {
+                    SpreadsheetGridView(grid: grid, style: .inline)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .clipped()
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let title = preview.heading {
+                            Text(title).font(.system(size: 14, weight: .semibold))
+                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(preview.body)
+                            .font(.system(size: item.kind == .code ? 11 : 12,
+                                          weight: .regular,
+                                          design: item.kind == .code ? .monospaced : .default))
+                            .foregroundStyle(FolioTheme.paperInk)
+                            .lineSpacing(4)
+                            .lineLimit(9)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(item.kind == .code ? 8 : 2)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .background(
-                        FolioTheme.recessedWell(for: colorScheme).opacity(colorScheme == .dark ? 0.55 : 0.45),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
+                    .background(FolioTheme.paperWell(code: item.kind == .code, scheme: colorScheme),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .clipped()
+                }
             }
 
             // Reserve exact footer height inside the baked card shell
@@ -865,6 +980,7 @@ private struct BakedCarouselCardShell: View, Equatable {
         }
         .padding(12)
         .frame(width: width, height: height, alignment: .topLeading)
+        .background(shape.fill(FolioTheme.paperWash(item.kind.tint)))
         .background(shape.fill(cardFill))
         .overlay(shape.strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1))
         // Bake soft shadow ONCE inside the Metal texture -> zero per-frame blur cost at 120Hz!
@@ -910,12 +1026,36 @@ private struct FloatingCarouselCard: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    var body: some View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var canToggleQueue: Bool { isQueued || !item.needsExplicitReveal }
+
+    @ViewBuilder var body: some View {
+        if canToggleQueue {
+            paper.accessibilityAction(named: isQueued ? "移出队列" : "加入队列", onToggleQueue)
+        } else {
+            paper
+        }
+    }
+
+    @ViewBuilder private var paper: some View {
         let shape = RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
         let accent = FolioTheme.primaryAccent(for: colorScheme)
-        let depthShade = min(Double(focusDist), 2.0) * (colorScheme == .dark ? 0.16 : 0.055)
+        let depth = PaperMotion.smooth(focusDist / 2)
+        let depthShade = Double(depth) * (colorScheme == .dark ? 0.24 : 0.095)
+        let shade = colorScheme == .dark ? Color.black : Color(red: 0.34, green: 0.29, blue: 0.20)
 
         ZStack(alignment: .bottom) {
+            // A soft contact ellipse rather than re-blurring a live text layer.
+            Ellipse()
+                .fill(RadialGradient(colors: [.black.opacity(colorScheme == .dark ? 0.32 : 0.14), .clear],
+                                     center: .center, startRadius: 0, endRadius: width * 0.46))
+                .frame(width: width, height: width)
+                .scaleEffect(y: 0.095, anchor: .center)
+                .frame(width: width, height: height)
+                .offset(y: height / 2 + 4 * (1 - depth))
+                .opacity(Double(1 - depth))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             BakedCarouselCardShell(
                 item: item,
                 shortcutIndex: index,
@@ -931,12 +1071,14 @@ private struct FloatingCarouselCard: View {
 
             // Lightweight GPU depth tint + continuous focus border bloom (zero pop!)
             shape
-                .fill(colorScheme == .dark ? Color.black.opacity(depthShade) : Color(red: 0.36, green: 0.31, blue: 0.22).opacity(depthShade))
+                .fill(LinearGradient(colors: [shade.opacity(depthShade * 0.35), shade.opacity(depthShade)],
+                                     startPoint: .top, endPoint: .bottom))
+                .overlay(shape.strokeBorder(FolioTheme.paperEdge(for: colorScheme), lineWidth: 0.8))
                 .frame(width: width, height: height)
                 .allowsHitTesting(false)
 
             shape
-                .strokeBorder(accent, lineWidth: 1.5)
+                .strokeBorder(accent.opacity(0.82), lineWidth: 1.2)
                 .frame(width: width, height: height)
                 .opacity(focusEmphasis)
                 .allowsHitTesting(false)
@@ -957,56 +1099,54 @@ private struct FloatingCarouselCard: View {
                 HStack(spacing: Self.actionSpacing) {
                     Button(action: onTogglePin) {
                         Image(systemName: item.pinned ? "pin.fill" : "pin")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
+                            .rotationEffect(.degrees(reduceMotion || item.pinned ? 0 : -18))
+                            .offset(y: reduceMotion || !item.pinned ? 0 : 1)
+                            .animation(reduceMotion ? nil : ClipFlowMotion.pinBounce, value: item.pinned)
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(item.pinned ? ClipCategory.pinned.labelColor(for: colorScheme) : Color.primary.opacity(0.80))
                             .frame(width: Self.pinButtonWidth, height: Self.actionButtonHeight)
                             .background(
                                 item.pinned
                                     ? ClipCategory.pinned.tint.opacity(0.14)
-                                    : FolioTheme.recessedWell(for: colorScheme),
+                                    : .clear,
                                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
-                            )
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(FanControlStyle())
                     .help(item.pinned ? "取消置顶" : "置顶卡片")
                     .accessibilityLabel(item.pinned ? "取消置顶" : "置顶卡片")
 
                     Button(action: onToggleQueue) {
-                        Image(systemName: isQueued ? "checkmark" : "plus")
-                            .font(.system(size: ClipFlowType.mono, weight: .semibold))
+                        Image(systemName: isQueued ? "text.badge.checkmark" : "text.badge.plus")
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(isQueued ? FolioTheme.sageAccent(for: colorScheme) : Color.primary.opacity(0.80))
                             .frame(width: Self.queueButtonWidth, height: Self.actionButtonHeight)
                             .background(
                                 isQueued
                                     ? FolioTheme.sageAccent(for: colorScheme).opacity(0.14)
-                                    : FolioTheme.recessedWell(for: colorScheme),
+                                    : .clear,
                                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
-                            )
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .help(isQueued ? "移出顺序粘贴" : "加入顺序粘贴")
+                    .buttonStyle(FanControlStyle(available: canToggleQueue))
+                    .disabled(!canToggleQueue)
+                    .help(isQueued ? "移出顺序粘贴" : (item.needsExplicitReveal ? "显示内容后可入队" : "加入顺序粘贴"))
 
                     Button(action: onPaste) {
                         HStack(spacing: 2) {
-                            Text("粘贴")
+                            Text(item.needsExplicitReveal ? "查看" : "粘贴")
                             if isKeyboardTarget {
-                                Text("↩").font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
+                                Image(systemName: "return").font(.system(size: 9, weight: .semibold))
                             }
                         }
-                        .font(.system(size: ClipFlowType.mono, weight: .semibold))
+                        .font(.system(size: ClipFlowType.meta, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: Self.pasteButtonWidth, height: Self.actionButtonHeight)
                         .background(accent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(FanControlStyle())
                 }
                 .opacity(focusEmphasis)
                 .allowsHitTesting(isInteractiveFocus)
@@ -1019,17 +1159,21 @@ private struct FloatingCarouselCard: View {
         .contentShape(shape)
         .onTapGesture { onPaste() }
         .contextMenu {
-            Button("粘贴") { onPaste() }
+            Button(item.needsExplicitReveal ? "在活页夹中查看" : "粘贴") { onPaste() }
             if PlainTextPaste.canPasteAsPlainText(item) {
                 Button(PlainTextPaste.pasteTitle) { onPastePlain() }
             }
             Button("查看详情 (空格)") { onInspect() }
             Button(item.pinned ? "取消置顶" : "置顶卡片") { onTogglePin() }
-            Button("复制") { onCopy() }
-            Button(isQueued ? "移出顺序粘贴" : "加入顺序粘贴") { onToggleQueue() }
+            if !item.needsExplicitReveal { Button("复制") { onCopy() } }
+            if canToggleQueue {
+                Button(isQueued ? "移出顺序粘贴" : "加入顺序粘贴") { onToggleQueue() }
+            }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.sourceApp)，\(item.title)，第 \(index + 1) 张")
+        .accessibilityLabel("\(item.sourceApp)，\(item.isSensitive && !isRevealed ? "受保护记录" : item.title)，第 \(index + 1) 张")
+        .accessibilityAction(named: item.pinned ? "取消置顶" : "置顶", onTogglePin)
+        .accessibilityAction(named: "查看详情", onInspect)
     }
 }
 
@@ -1071,7 +1215,7 @@ private struct FloatingDockIconButton: View {
                 .contentShape(Circle())
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: isHovered)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(FanControlStyle())
         .onHover { isHovered = $0 }
         .help(helpText)
         .accessibilityLabel(accessibilityLabel)
@@ -1105,6 +1249,7 @@ private struct CarouselPointerMonitor: NSViewRepresentable {
     let innerOffset: CGFloat
     let outerOffset: CGFloat
     let reduceMotion: Bool
+    let opening: CGFloat
     let focusedSlotDelta: CGFloat
     let focusedTargetID: UUID?
     let hoveredID: UUID?
@@ -1137,6 +1282,7 @@ private struct CarouselPointerMonitor: NSViewRepresentable {
         view.innerOffset = innerOffset
         view.outerOffset = outerOffset
         view.reduceMotion = reduceMotion
+        view.opening = opening
         view.focusedSlotDelta = focusedSlotDelta
         view.focusedTargetID = focusedTargetID
         view.currentHoveredID = hoveredID
@@ -1170,6 +1316,7 @@ final class CarouselPointerMonitorView: NSView {
     var innerOffset: CGFloat = 118
     var outerOffset: CGFloat = 195
     var reduceMotion = false
+    var opening: CGFloat = 1
     var focusedSlotDelta: CGFloat = 0
     var focusedTargetID: UUID?
     var currentHoveredID: UUID?
@@ -1313,21 +1460,22 @@ final class CarouselPointerMonitorView: NSView {
     /// Returns the card's current visual bounding rect in AppKit bottom-up window coordinates,
     /// anchoring `HUDInspectorOverlay`'s expand/collapse morph directly onto the source card.
     func cardRectInWindow(for itemID: UUID) -> CGRect? {
-        guard stageSize.width > 0, stageSize.height > 0, window != nil else { return nil }
         let target = targets.first(where: { $0.id == itemID })
             ?? CarouselHitTarget(id: itemID, delta: 0)
-        let slotDelta = target.delta
-        let focusDelta = slotDelta - focusedSlotDelta
-        let focusDist = abs(focusDelta)
-        let xOffset = QuickPasteFanDeckView.interpolatedX(slotDelta: slotDelta, inner: innerOffset, outer: outerOffset)
-        let yOffset = reduceMotion ? 0 : QuickPasteFanDeckView.interpolatedY(focusDist: focusDist)
-        let scale = QuickPasteFanDeckView.interpolatedScale(focusDist: focusDist)
-        let w = cardWidth * scale
-        let h = cardHeight * scale
-        let centerX = stageSize.width / 2 + xOffset
-        let centerY = stageSize.height / 2 + yOffset
-        let bottomUpY = bounds.height - (centerY + h / 2)
-        let localRect = CGRect(x: centerX - w / 2, y: bottomUpY, width: w, height: h)
+        return cardRectInWindow(pose: pose(target))
+    }
+
+    func restingCardRectInWindow() -> CGRect? {
+        cardRectInWindow(pose: PaperFanPose(slot: 0, focus: 0, inner: innerOffset, outer: outerOffset,
+                                            opening: 1, reduced: reduceMotion))
+    }
+
+    private func cardRectInWindow(pose: PaperFanPose) -> CGRect? {
+        guard stageSize.width > 0, stageSize.height > 0, window != nil else { return nil }
+        let card = CGRect(x: 0, y: 0, width: cardWidth, height: cardHeight)
+        let visual = card.applying(pose.transform(stage: stageSize, card: card.size))
+        let localRect = CGRect(x: visual.minX, y: bounds.height - visual.maxY,
+                               width: visual.width, height: visual.height)
         let rect = convert(localRect, to: nil)
         guard !rect.isNull, rect.width > 1, rect.height > 1 else { return nil }
         return rect
@@ -1362,44 +1510,21 @@ final class CarouselPointerMonitorView: NSView {
         return nil
     }
 
+    private func pose(_ target: CarouselHitTarget) -> PaperFanPose {
+        PaperFanPose(slot: target.delta, focus: focusedSlotDelta, inner: innerOffset, outer: outerOffset,
+                     opening: opening, reduced: reduceMotion)
+    }
+
     private func evaluateHit(_ point: CGPoint, target: CarouselHitTarget, extraPadding: CGFloat) -> CarouselCardHitResult? {
-        let slotDelta = target.delta
-        let focusDelta = slotDelta - focusedSlotDelta
-        let focusDist = abs(focusDelta)
-
-        let xOffset = QuickPasteFanDeckView.interpolatedX(slotDelta: slotDelta, inner: innerOffset, outer: outerOffset)
-        let yOffset = reduceMotion ? 0 : QuickPasteFanDeckView.interpolatedY(focusDist: focusDist)
-        let scale = QuickPasteFanDeckView.interpolatedScale(focusDist: focusDist)
-        let angleDeg = reduceMotion ? 0 : QuickPasteFanDeckView.interpolatedAngle(focusDelta: focusDelta)
-
-        let w = cardWidth * scale
-        let h = cardHeight * scale
-        let centerX = stageSize.width / 2 + xOffset
-        let centerY = stageSize.height / 2 + yOffset
-
-        // Exact inverse of `.scaleEffect(scale)` followed by `.rotationEffect(.degrees(angleDeg), anchor: .bottom)`
-        // (SwiftUI rotates around the unscaled layout frame's bottom edge at `centerY + cardHeight / 2`).
-        let pivotX = centerX
-        let pivotY = centerY + cardHeight / 2
-
-        let dx = point.x - pivotX
-        let dy = point.y - pivotY
-        let radians = -angleDeg * .pi / 180.0
-        let cosA = CGFloat(cos(radians))
-        let sinA = CGFloat(sin(radians))
-        let rx = dx * cosA - dy * sinA
-        let ry = dx * sinA + dy * cosA
-
-        let ux = rx
-        let uy = ry + cardHeight / 2
-        guard abs(ux) <= (w / 2 + extraPadding) && abs(uy) <= (h / 2 + extraPadding) else {
-            return nil
-        }
-
+        let projected = pose(target)
+        let card = CGRect(x: 0, y: 0, width: cardWidth, height: cardHeight)
+        let local = point.applying(projected.transform(stage: stageSize, card: card.size).inverted())
+        let padding = extraPadding / projected.scale
+        guard card.insetBy(dx: -padding, dy: -padding).contains(local) else { return nil }
         var action: CarouselCardHitAction = .paste
-        if target.id == focusedTargetID && focusDist < 0.25 && scale > 0.01 {
-            let localX = ux / scale + cardWidth / 2
-            let localY = uy / scale + cardHeight / 2
+        if target.id == focusedTargetID && abs(target.delta - focusedSlotDelta) < 0.35 {
+            let localX = local.x
+            let localY = local.y
             let queueMaxX = cardWidth - FloatingCarouselCard.footerHorizontalPadding
                 - FloatingCarouselCard.pasteButtonWidth - FloatingCarouselCard.actionSpacing
             let queueMinX = queueMaxX - FloatingCarouselCard.queueButtonWidth

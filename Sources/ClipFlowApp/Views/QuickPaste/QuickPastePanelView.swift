@@ -85,7 +85,7 @@ struct QuickPastePanelView: View {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: ClipFlowType.meta, weight: .semibold))
                                 .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
-                            TextField("输入关键词过滤…", text: $query)
+                            TextField("搜索全部历史…", text: $query)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: ClipFlowType.body, weight: .medium))
                                 .focused($isFloatingSearchFocused)
@@ -101,7 +101,7 @@ struct QuickPastePanelView: View {
                                     .font(.system(size: ClipFlowType.body))
                                     .foregroundStyle(.secondary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(FanControlStyle())
                             .help("关闭搜索 (Esc)")
                         }
                         .padding(.horizontal, 12)
@@ -116,36 +116,49 @@ struct QuickPastePanelView: View {
                         )
                         .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.12), radius: 10, y: 4)
                         .transition(.opacity.combined(with: .offset(y: -6)))
-                    } else if let head = queued.first {
-                        Button {
-                            guard pasteStack.queuedIDs.first == head.id else { return }
-                            onClose()
-                            onPasteNext()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(FolioTheme.sageAccent(for: colorScheme))
-                                    .frame(width: 6, height: 6)
-                                Text("待贴 ① \(PasteStackTrayView.shortLabel(for: head, store: store))")
-                                    .font(.system(size: ClipFlowType.meta, weight: .semibold))
-                                    .lineLimit(1)
-                                Text("粘贴下一条")
-                                    .font(.system(size: ClipFlowType.mono, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
+                    } else {
+                        HStack(spacing: 10) {
+                            HStack(spacing: 5) {
+                                Image(systemName: preferredTargetName == nil ? "questionmark.circle" : "arrow.up.forward.app")
+                                    .accessibilityHidden(true)
+                                Text(preferredTargetName.map { "粘贴到 \($0)" } ?? "粘贴目标待确认")
+                                    .lineLimit(1).truncationMode(.middle)
                             }
-                            .padding(.horizontal, 12)
-                            .frame(height: 30)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(FolioTheme.deckCardFill(depth: 0, for: colorScheme).opacity(0.96))
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
-                            )
-                            .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 8, y: 3)
+                            .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                            .font(.system(size: 12, weight: .medium))
+                            if let head = queued.first {
+                                Divider().frame(height: 14)
+                                Button {
+                                    guard pasteStack.queuedIDs.first == head.id else { return }
+                                    onClose()
+                                    onPasteNext()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "square.stack.3d.down.right")
+                                        Text("队首").fixedSize()
+                                        Text(PasteStackTrayView.shortLabel(for: head, store: store))
+                                            .lineLimit(1).truncationMode(.tail)
+                                            .frame(maxWidth: 140, alignment: .leading)
+                                        Text("1 / \(queued.count)").monospacedDigit().fixedSize()
+                                            .font(.system(size: ClipFlowType.mono, weight: .medium))
+                                        Image(systemName: "arrow.right")
+                                    }
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(height: 30)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(FanControlStyle())
+                                .accessibilityLabel("粘贴队首，待贴 \(queued.count) 条")
+                                .help("粘贴队首，不影响卡片选择")
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(FolioTheme.deckCardFill(depth: 0, for: colorScheme), in: Capsule())
+                        .overlay(Capsule().strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 0.75))
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 8, y: 3)
                     }
                 }
                 .frame(height: 36)
@@ -153,13 +166,17 @@ struct QuickPastePanelView: View {
 
                 if clips.isEmpty {
                     VStack(spacing: 10) {
-                        Text(query.isEmpty ? "还没有剪贴记录" : "没有匹配「\(query)」的卡片")
+                        Image(systemName: query.isEmpty ? "doc.on.doc" : "magnifyingglass")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
+                            .accessibilityHidden(true)
+                        Text(query.isEmpty ? "还没有剪贴记录" : "没有匹配的卡片")
                             .font(.system(size: ClipFlowType.cardTitle, weight: .semibold))
                         if !query.isEmpty {
                             Button("清除搜索") { dismissFloatingSearch() }
                                 .buttonStyle(FolioButtonStyle(prominence: .secondary))
                         } else {
-                            Text("复制文字或图片后按 \(store.quickPasteShortcut.displayName) 呼出")
+                            Text(store.capturePaused ? "剪贴监听已暂停，可在设置中恢复。" : "复制文字或图片后按 \(store.quickPasteShortcut.displayName) 呼出")
                                 .font(.system(size: ClipFlowType.meta))
                                 .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
                         }
@@ -217,9 +234,7 @@ struct QuickPastePanelView: View {
                 }
             }
             .padding(.vertical, 8)
-            .opacity(inspector.blocksBackground ? 0.34 : 1)
-            .scaleEffect(reduceMotion ? 1 : (inspector.blocksBackground ? 0.965 : 1))
-            .animation(reduceMotion ? nil : ClipFlowMotion.pageSwitch, value: inspector.blocksBackground)
+            .modifier(FanInspectorBackground(motion: inspector.motion, reduceMotion: reduceMotion))
             .allowsHitTesting(!inspector.blocksBackground)
             .disabled(inspector.blocksBackground)
             .accessibilityHidden(inspector.blocksBackground)
@@ -246,9 +261,12 @@ struct QuickPastePanelView: View {
                             onClose()
                             onPastePlain(current)
                         }
-                    }
+                    },
+                    onOpenProtected: { openProtected(inspectingItem.id) }
                 )
                 .frame(maxWidth: 360, maxHeight: QuickPastePanelLayout.floatingCarouselHeight - 16)
+                .allowsHitTesting(inspector.snapshot.phase != .closing)
+                .accessibilityHidden(inspector.snapshot.phase == .closing)
             }
         }
         .frame(width: QuickPastePanelLayout.floatingCarouselWidth, height: QuickPastePanelLayout.floatingCarouselHeight, alignment: .center)
@@ -390,7 +408,8 @@ struct QuickPastePanelView: View {
                             onClose()
                             onPastePlain(current)
                         }
-                    }
+                    },
+                    onOpenProtected: { openProtected(inspectingItem.id) }
                 )
             }
         }
@@ -559,8 +578,26 @@ struct QuickPastePanelView: View {
         }
     }
 
+    private func openProtected(_ id: UUID) {
+        guard let current = store.item(withID: id), current.isSensitive else { return }
+        inspector.reset()
+        onClose()
+        if !store.filteredItems.contains(where: { $0.id == id }) {
+            store.searchText = ""
+            store.selectedCategory = .protected
+        }
+        store.historySelection.selectForLibrary(current.id, mode: store.libraryViewMode)
+        onOpenLibrary()
+    }
+
     private func paste(_ item: ClipboardItem, plainText: Bool) {
         selection.itemID = item.id
+        if item.needsExplicitReveal {
+            // Never request credentials from the transient panel. Show the record,
+            // still masked, in the full window where the user can choose to reveal it.
+            openProtected(item.id)
+            return
+        }
         onClose()
         if plainText, PlainTextPaste.canPasteAsPlainText(item) {
             onPastePlain(item)

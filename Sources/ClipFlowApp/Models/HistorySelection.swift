@@ -3,7 +3,23 @@ import Combine
 /// Selection changes are independent of clipboard content and settings.
 @MainActor
 final class HistorySelection: ObservableObject {
-    @Published var itemID: ClipboardItem.ID?
+    @Published var itemID: ClipboardItem.ID? {
+        didSet { if oldValue != itemID { pendingListScrollID = nil } }
+    }
+    // Opening the library can precede both creation of the list and a filter update.
+    // Retain just this explicit jump, never a normal selection or a private payload.
+    private(set) var pendingListScrollID: ClipboardItem.ID?
+
+    func selectForLibrary(_ id: ClipboardItem.ID, mode: LibraryViewMode) {
+        select(id, reveal: false)
+        pendingListScrollID = mode == .list ? id : nil
+        revealRequests.send(id)
+    }
+
+    func didShowListRow(_ id: ClipboardItem.ID) {
+        if pendingListScrollID == id { pendingListScrollID = nil }
+    }
+
     /// Keyboard navigation asks the owning list to scroll; pointer selection never does.
     let revealRequests = PassthroughSubject<ClipboardItem.ID, Never>()
 

@@ -99,9 +99,10 @@ final class DisplayLinkDriver {
 
 enum ClipFlowMotion {
     /// Calm, restrained critically-damped springs (no playful overshoot).
+    static let paperHover = Animation.timingCurve(0.17, 0.86, 0.26, 1, duration: 0.19)
     static let overlay = Animation.interactiveSpring(response: 0.22, dampingFraction: 0.94, blendDuration: 0.06)
     static let deckFlip = Animation.spring(response: 0.26, dampingFraction: 0.92, blendDuration: 0.04)
-    static let pinBounce = Animation.spring(response: 0.24, dampingFraction: 0.86, blendDuration: 0.02)
+    static let pinBounce = Animation.spring(response: 0.22, dampingFraction: 0.98, blendDuration: 0.02)
     static let tabSelection = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.18)
     static let pageSwitch = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.24)
     static let pageExit = Animation.easeOut(duration: 0.12)

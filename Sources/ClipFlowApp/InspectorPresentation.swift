@@ -12,6 +12,7 @@ protocol InspectorAnimationDriving: AnyObject {
 @MainActor
 final class InspectorMotionProgress: ObservableObject {
     @Published private(set) var value: CGFloat
+    @Published fileprivate(set) var fanReturn: FanInspectorReturn?
     init(value: CGFloat = 0) { self.value = min(1, max(0, value.isFinite ? value : 0)) }
     func setValue(_ value: CGFloat) {
         guard value.isFinite else { return }
@@ -44,6 +45,7 @@ final class InspectorPresentation: ObservableObject {
         let switchingItem = snapshot.itemID != nil && snapshot.itemID != itemID
         let revision = snapshot.revision &+ 1
         afterClose = nil
+        if motion.fanReturn != nil { motion.fanReturn = nil }
         if let source { sourceAnchor = source }
         else if switchingItem { sourceAnchor = nil }
         let origin = sourceAnchor?.rectInWindow() ?? (switchingItem ? nil : snapshot.sourceRectInWindow)
@@ -57,8 +59,11 @@ final class InspectorPresentation: ObservableObject {
         guard snapshot.phase != .closed, snapshot.phase != .closing else { return }
         let revision = snapshot.revision &+ 1
         afterClose = action
+        if let resting = sourceAnchor?.fanRestingRect, let opening = snapshot.sourceRectInWindow {
+            motion.fanReturn = FanInspectorReturn(openingRect: opening, restingRect: resting, start: motion.value)
+        }
         snapshot = Snapshot(phase: .closing, itemID: snapshot.itemID, revision: revision,
-            sourceRectInWindow: sourceAnchor?.rectInWindow() ?? snapshot.sourceRectInWindow)
+            sourceRectInWindow: motion.fanReturn?.restingRect ?? sourceAnchor?.rectInWindow() ?? snapshot.sourceRectInWindow)
         driver.cancel()
         drive(to: 0, duration: reduceMotion ? ClipFlowMotion.inspectorReduced : ClipFlowMotion.inspectorClose, revision: revision)
     }
@@ -69,6 +74,7 @@ final class InspectorPresentation: ObservableObject {
         snapshot = Snapshot(phase: .closed, itemID: nil, revision: snapshot.revision &+ 1)
         driver.cancel()
         motion.setValue(0)
+        if motion.fanReturn != nil { motion.fanReturn = nil }
     }
 
     func invalidateIfMissing(availableIDs: Set<UUID>) {
@@ -89,6 +95,7 @@ final class InspectorPresentation: ObservableObject {
                 self.afterClose = nil
                 self.sourceAnchor = nil
                 self.snapshot = Snapshot(phase: .closed, itemID: nil, revision: revision)
+                if self.motion.fanReturn != nil { self.motion.fanReturn = nil }
                 action?()
             }
         }

@@ -70,34 +70,12 @@ final class HistoryRowScrollView: NSScrollView {
         onInspectItem: @escaping (ClipboardItem) -> Void) {
         if revealObservation == nil {
             revealObservation = store.historySelection.revealRequests.sink { [weak self] id in
-                self?.reveal(id)
+                self?.document.materialize(scrollingTo: id)
             }
         }
         document.apply(items: items, revealedItemIDs: revealedItemIDs, store: store, palette: palette,
             enabled: enabled, colorScheme: colorScheme, onInspectFrom: onInspectFrom,
             onInspectItem: onInspectItem)
-    }
-
-    private func reveal(_ id: UUID) {
-        let clip = contentView.bounds
-        let placed = HistoryRowGeometry.place(items: document.items, width: clip.width)
-        guard let index = document.items.firstIndex(where: { $0.id == id }),
-              placed.frames.indices.contains(index) else { return }
-        let frame = placed.frames[index]
-        let target: CGFloat
-        if frame.minY < clip.minY {
-            target = frame.minY
-        } else if frame.maxY > clip.maxY {
-            target = frame.maxY - clip.height
-        } else {
-            return
-        }
-        let y = min(max(0, target), max(0, placed.height - clip.height))
-        let origin = contentView.bounds.origin
-        guard abs(origin.y - y) > 0.5 else { return }
-        contentView.scroll(to: NSPoint(x: 0, y: y))
-        reflectScrolledClipView(contentView)
-        document.materialize()
     }
 }
 
@@ -151,7 +129,7 @@ final class HistoryRowDocument: NSView {
         materialize()
     }
 
-    func materialize() {
+    func materialize(scrollingTo requestedID: UUID? = nil) {
         guard !materializing, let store, let scroll = enclosingScrollView else { return }
         materializing = true
         defer { materializing = false }
@@ -166,6 +144,24 @@ final class HistoryRowDocument: NSView {
         if scroll.contentView.bounds.origin != origin {
             scroll.contentView.scroll(to: origin)
             scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        // Use the newly laid-out rows, even if the previous filter did not contain the target.
+        // A subsequent bounds notification must not override the user's own scroll position.
+        let selection = store.historySelection
+        if enabled, window != nil, clip.height > 1, clip.width > 1,
+           let id = requestedID ?? selection.pendingListScrollID, id == selection.itemID,
+           let index = items.firstIndex(where: { $0.id == id }) {
+            let row = placed.frames[index]
+            if row.minY < clip.minY || row.maxY > clip.maxY {
+                let target = row.minY < clip.minY ? row.minY : row.maxY - clip.height
+                let y = min(max(0, target), max(0, height - clip.height))
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            let viewport = scroll.contentView.bounds
+            if row.minY >= viewport.minY - 1, row.maxY <= viewport.maxY + 1 {
+                selection.didShowListRow(id)
+            }
         }
         let visible = scroll.contentView.bounds
         for (item, rowFrame) in zip(items, placed.frames) {
@@ -194,9 +190,7 @@ final class HistoryRowDocument: NSView {
         row.lockedHeight = LibraryCardLayout.height(for: item)
         row.pinActionTitle = item.pinned ? "取消置顶" : "置顶"
         let snippet = store.displaySnippet(for: item)
-        let summary = ClipboardCardSummary.plainFirstLine(of: store.displayFullText(for: item))
-        let spoken = SpreadsheetPreview.spokenSummary(for: item) ?? (summary.isEmpty ? snippet : summary)
-        row.accessibilitySummary = "\(item.sourceApp)，\(SpreadsheetPreview.typeLabel(for: item))，\(spoken)，\(item.timeLabel)"
+        row.accessibilitySummary = ClipboardCardSummary.accessibilitySummary(for: item, store: store, fallback: snippet)
         let inspect = InspectorSourceAnchor.callback(for: row,
             fallback: { [weak self] in self?.inspect(id) },
             anchored: { [weak self] source in self?.inspect(id, source: source) })
@@ -205,10 +199,17 @@ final class HistoryRowDocument: NSView {
                 store: store, hover: row.hover).environment(\.colorScheme, colorScheme)),
             selectionView: AnyView(LibrarySelectionChrome(itemID: id, selection: store.historySelection,
                 tint: item.kind.tint, palette: palette).environment(\.colorScheme, colorScheme)),
+            needsExplicitReveal: item.needsExplicitReveal,
             onSelect: { [weak self] in self?.select(id) },
             onInspect: inspect,
-            onAction: { [weak self] action in self?.perform(action, id: id) },
-            menuProvider: { [weak self] in self?.menu(for: id, inspect: inspect) ?? [] }
+            onAction: { [weak store] action in
+                guard let store else { return false }
+                return LibraryRowActions.perform(action, id: id, store: store)
+            },
+            menuProvider: { [weak store] in
+                guard let store else { return [] }
+                return LibraryRowActions.menu(id: id, store: store, inspect: inspect)
+            }
         )
     }
 
@@ -223,25 +224,4 @@ final class HistoryRowDocument: NSView {
         else { onInspectItem(item) }
     }
 
-    private func perform(_ action: LibraryCardAction, id: UUID) {
-        guard let store, let item = store.item(withID: id) else { return }
-        switch action {
-        case .copy: ClipFlowRuntime.shared.copyToClipboard(item)
-        case .pin: store.togglePin(id)
-        case .queue: store.pasteStack.toggle(id)
-        case .paste: ClipFlowRuntime.shared.paste(item)
-        case .delete: store.delete(id)
-        }
-    }
-
-    private func menu(for id: UUID, inspect: @escaping () -> Void) -> [ClipboardRowMenuEntry] {
-        guard let store, let item = store.item(withID: id) else { return [] }
-        return ClipboardRowMenu.entries(for: item, store: store, leading: [
-            .action(title: "查看详情", symbol: "arrow.up.left.and.arrow.down.right", handler: inspect),
-            .action(title: "粘贴", symbol: "arrow.down.doc") { [weak store] in
-                guard let latest = store?.item(withID: id) else { return }
-                ClipFlowRuntime.shared.paste(latest)
-            }
-        ])
-    }
 }

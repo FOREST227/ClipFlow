@@ -7,15 +7,18 @@ struct InspectorSourceAnchor {
     private weak var view: NSView?
     private let identifier: NSUserInterfaceItemIdentifier?
     private let fixedRectInWindow: CGRect?
+    let fanRestingRect: CGRect?
     init(view: NSView) {
         self.view = view
         self.identifier = view.identifier
         self.fixedRectInWindow = nil
+        self.fanRestingRect = nil
     }
-    init(rectInWindow: CGRect) {
+    init(rectInWindow: CGRect, fanRestingRect: CGRect? = nil) {
         self.view = nil
         self.identifier = nil
         self.fixedRectInWindow = rectInWindow
+        self.fanRestingRect = fanRestingRect
     }
     static func callback(for view: NSView, fallback: @escaping () -> Void,
                          anchored: ((InspectorSourceAnchor) -> Void)?) -> () -> Void {

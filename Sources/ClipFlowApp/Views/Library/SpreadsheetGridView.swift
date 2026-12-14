@@ -19,7 +19,7 @@ struct SpreadsheetGridView: View {
         VStack(alignment: .leading, spacing: 0) {
             if style == .detail {
                 GeometryReader { proxy in
-                    let sheet = measuredGrid(visible.rows)
+                    let sheet = measuredGrid(visible.rows, availableWidth: proxy.size.width - 16)
                     if contentHeight > proxy.size.height + 1 {
                         ScrollView([.horizontal, .vertical], showsIndicators: true) {
                             sheet
@@ -76,8 +76,8 @@ struct SpreadsheetGridView: View {
     private var line: Color { Color.primary.opacity(0.12) }
     private var fontSize: CGFloat { style == .detail ? 12 : 11 }
 
-    private func measuredGrid(_ rows: [[String]]) -> some View {
-        gridBody(rows, scrolls: true)
+    private func measuredGrid(_ rows: [[String]], availableWidth: CGFloat) -> some View {
+        gridBody(rows, scrolls: true, availableWidth: availableWidth)
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .background(GeometryReader { proxy in
@@ -85,8 +85,8 @@ struct SpreadsheetGridView: View {
             })
     }
 
-    private func gridBody(_ rows: [[String]], scrolls: Bool) -> some View {
-        let widths = scrolls ? columnWidths(for: rows) : []
+    private func gridBody(_ rows: [[String]], scrolls: Bool, availableWidth: CGFloat = 0) -> some View {
+        let widths = scrolls ? Self.fittedColumns(columnWidths(for: rows), availableWidth: availableWidth) : []
         return VStack(spacing: 0) {
             ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
                 HStack(spacing: 0) {
@@ -142,6 +142,19 @@ struct SpreadsheetGridView: View {
             }
         }
         return widths
+    }
+
+    /// Spread spare points across short rows, keeping the measured widths for wide sheets.
+    /// Whole-point boundaries keep the rules sharp at either display scale.
+    static func fittedColumns(_ natural: [CGFloat], availableWidth: CGFloat) -> [CGFloat] {
+        guard !natural.isEmpty, availableWidth.isFinite else { return natural }
+        let free = floor(availableWidth) - natural.reduce(0, +)
+        guard free > 0 else { return natural }
+        let count = CGFloat(natural.count)
+        return natural.enumerated().map { index, width in
+            let extra = floor(free * CGFloat(index + 1) / count) - floor(free * CGFloat(index) / count)
+            return min(220, width + extra)
+        }
     }
 
     private static let inlineRowLimit = 3

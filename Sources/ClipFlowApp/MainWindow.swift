@@ -472,6 +472,9 @@ private struct PageMotion: ViewModifier {
             .allowsHitTesting(isSelected)
             .disabled(!isSelected)
             .accessibilityHidden(!isSelected)
-            .animation(reduceMotion ? nil : (isSelected ? ClipFlowMotion.pageSwitch : ClipFlowMotion.pageExit), value: isSelected)
+            // Drop outgoing ink immediately, even when the spine supplies an
+            // outer animation. Two readable pages must never cross-fade.
+            .animation(isSelected && !reduceMotion ? ClipFlowMotion.pageSwitch : nil, value: isSelected)
+            .zIndex(isSelected ? 1 : 0)
     }
 }

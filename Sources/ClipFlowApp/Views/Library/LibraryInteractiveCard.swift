@@ -1,6 +1,70 @@
 import AppKit
 import SwiftUI
 
+/// SwiftUI draws these two tools. The native row uses the very same slots for clicks.
+enum LockedLibraryTool: CaseIterable {
+    case pin, inspect
+
+    static let buttonWidth: CGFloat = 30
+    static var width: CGFloat {
+        let layout = LibraryCardActionLayout.self
+        return 2 * layout.padding + 2 * buttonWidth + layout.spacing
+    }
+
+    static func hit(at point: CGPoint, rowWidth: CGFloat) -> Self? {
+        let layout = LibraryCardActionLayout.self
+        let bar = CGRect(x: rowWidth - layout.trailingInset - width, y: layout.topInset,
+                         width: width, height: layout.barSize.height)
+        guard bar.minX >= 0, bar.contains(point) else { return nil }
+        return point.x < bar.midX ? .pin : .inspect
+    }
+}
+
+/// Both list hosts resolve the current item again at the moment of dispatch.
+@MainActor
+enum LibraryRowActions {
+    static func perform(_ action: LibraryCardAction, id: UUID, store: ClipFlowStore) -> Bool {
+        guard let item = store.item(withID: id) else { return false }
+        guard !item.needsExplicitReveal || action == .pin || action == .delete else { return false }
+        switch action {
+        case .copy: return ClipFlowRuntime.shared.copyToClipboard(item)
+        case .pin: store.togglePin(id)
+        case .queue: store.pasteStack.toggle(id)
+        case .paste: ClipFlowRuntime.shared.paste(item)
+        case .delete: store.delete(id)
+        }
+        return true
+    }
+
+    static func menu(id: UUID, store: ClipFlowStore, inspect: @escaping () -> Void) -> [ClipboardRowMenuEntry] {
+        guard let item = store.item(withID: id) else { return [] }
+        let details = ClipboardRowMenuEntry.action(title: "查看详情", symbol: "arrow.up.left.and.arrow.down.right", handler: inspect)
+        if item.needsExplicitReveal {
+            let legacy = store.isLegacyLocked(item)
+            return [
+                details,
+                .action(title: item.pinned ? "取消置顶" : "置顶", symbol: item.pinned ? "pin.slash" : "pin") { [weak store] in
+                    store?.togglePin(id)
+                },
+                .action(title: legacy ? "导入这条旧记录" : "显示内容", symbol: legacy ? "lock.open" : "eye") { [weak store] in
+                    guard let store, let current = store.item(withID: id), current.needsExplicitReveal,
+                          store.isLegacyLocked(current) == legacy else { return }
+                    store.requestReveal(current, importLegacy: legacy)
+                },
+                .separator,
+                .action(title: "删除条目", symbol: "trash") { [weak store] in store?.delete(id) }
+            ]
+        }
+        return ClipboardRowMenu.entries(for: item, store: store, leading: [
+            details,
+            .action(title: "粘贴", symbol: "arrow.down.doc") { [weak store] in
+                guard let store else { return }
+                _ = perform(.paste, id: id, store: store)
+            }
+        ])
+    }
+}
+
 struct LibraryInteractiveCard: NSViewRepresentable {
     @Environment(\.isEnabled) private var isEnabled
     let item: ClipboardItem
@@ -26,9 +90,7 @@ struct LibraryInteractiveCard: NSViewRepresentable {
         view.interactionEnabled = isEnabled
         view.identifier = NSUserInterfaceItemIdentifier(id.uuidString)
         let inspect = InspectorSourceAnchor.callback(for: view, fallback: onInspect, anchored: onInspectFrom)
-        let summary = ClipboardCardSummary.plainFirstLine(of: store.displayFullText(for: item))
-        let spoken = SpreadsheetPreview.spokenSummary(for: item) ?? (summary.isEmpty ? displayedSnippet : summary)
-        view.accessibilitySummary = "\(item.sourceApp)，\(SpreadsheetPreview.typeLabel(for: item))，\(spoken)，\(item.timeLabel)"
+        view.accessibilitySummary = ClipboardCardSummary.accessibilitySummary(for: item, store: store, fallback: displayedSnippet)
         view.pinActionTitle = item.pinned ? "取消置顶" : "置顶"
         view.lockedHeight = LibraryCardLayout.height(for: item)
         view.update(
@@ -43,27 +105,16 @@ struct LibraryInteractiveCard: NSViewRepresentable {
             ),
             selectionView: AnyView(LibrarySelectionChrome(itemID: id,
                 selection: store.historySelection, tint: item.kind.tint, palette: palette)),
+            needsExplicitReveal: item.needsExplicitReveal,
             onSelect: onSelect,
             onInspect: inspect,
             onAction: { [weak store] action in
-                guard let store, let current = store.item(withID: id) else { return }
-                switch action {
-                case .copy: ClipFlowRuntime.shared.copyToClipboard(current)
-                case .pin: store.togglePin(id)
-                case .queue: store.pasteStack.toggle(id)
-                case .paste: ClipFlowRuntime.shared.paste(current)
-                case .delete: store.delete(id)
-                }
+                guard let store else { return false }
+                return LibraryRowActions.perform(action, id: id, store: store)
             },
             menuProvider: { [weak store] in
-                guard let store, let current = store.item(withID: id) else { return [] }
-                return ClipboardRowMenu.entries(for: current, store: store, leading: [
-                    .action(title: "查看详情", symbol: "arrow.up.left.and.arrow.down.right", handler: inspect),
-                    .action(title: "粘贴", symbol: "arrow.down.doc") { [weak store] in
-                        guard let latest = store?.item(withID: id) else { return }
-                        ClipFlowRuntime.shared.paste(latest)
-                    }
-                ])
+                guard let store else { return [] }
+                return LibraryRowActions.menu(id: id, store: store, inspect: inspect)
             }
         )
     }
@@ -79,7 +130,8 @@ final class LibraryInteractiveHostingView: ClipboardRowHitView {
     private let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
     private var onSelect: () -> Void = {}
     private var onInspect: () -> Void = {}
-    private var onAction: ((LibraryCardAction) -> Void)?
+    private var needsExplicitReveal = false
+    private var onAction: ((LibraryCardAction) -> Bool)?
     private var hoverTrackingArea: NSTrackingArea?
     private static weak var lastClickedRow: LibraryInteractiveHostingView?
     private static var lastClickedIdentifier: NSUserInterfaceItemIdentifier?
@@ -124,9 +176,10 @@ final class LibraryInteractiveHostingView: ClipboardRowHitView {
     func update(
         rootView: AnyView,
         selectionView: AnyView? = nil,
+        needsExplicitReveal: Bool = false,
         onSelect: @escaping () -> Void,
         onInspect: @escaping () -> Void,
-        onAction: ((LibraryCardAction) -> Void)? = nil,
+        onAction: ((LibraryCardAction) -> Bool)? = nil,
         menuProvider: (() -> [ClipboardRowMenuEntry])? = nil
     ) {
         contentRevision += 1
@@ -134,6 +187,7 @@ final class LibraryInteractiveHostingView: ClipboardRowHitView {
         if let selectionView { selectionHostingView.rootView = selectionView }
         self.onSelect = onSelect
         self.onInspect = onInspect
+        self.needsExplicitReveal = needsExplicitReveal
         self.onAction = onAction
         self.menuProvider = menuProvider ?? { [] }
         if onAction == nil { setHovered(false) }
@@ -161,28 +215,26 @@ final class LibraryInteractiveHostingView: ClipboardRowHitView {
             rowAccessibilityActions = []
             return
         }
-        rowAccessibilityActions = [
-            NSAccessibilityCustomAction(name: "复制") { [weak self] in
-                self?.onAction?(.copy)
-                return true
-            },
-            NSAccessibilityCustomAction(name: pinActionTitle) { [weak self] in
-                self?.onAction?(.pin)
-                return true
-            },
-            NSAccessibilityCustomAction(name: "加入或移出顺序粘贴") { [weak self] in
-                self?.onAction?(.queue)
-                return true
-            },
-            NSAccessibilityCustomAction(name: "粘贴") { [weak self] in
-                self?.onAction?(.paste)
-                return true
-            },
-            NSAccessibilityCustomAction(name: "删除") { [weak self] in
-                self?.onAction?(.delete)
+        func action(_ title: String, _ command: LibraryCardAction) -> NSAccessibilityCustomAction {
+            NSAccessibilityCustomAction(name: title) { [weak self] in self?.perform(command) ?? false }
+        }
+        let pin = action(pinActionTitle, .pin)
+        let delete = action("删除", .delete)
+        if needsExplicitReveal {
+            let inspect = NSAccessibilityCustomAction(name: "查看详情") { [weak self] in
+                guard let self, self.interactionEnabled else { return false }
+                self.openDetails()
                 return true
             }
-        ]
+            rowAccessibilityActions = [inspect, pin, delete]
+        } else {
+            rowAccessibilityActions = [action("复制", .copy), pin, action("加入或移出顺序粘贴", .queue), action("粘贴", .paste), delete]
+        }
+    }
+
+    private func perform(_ action: LibraryCardAction) -> Bool {
+        guard interactionEnabled, !needsExplicitReveal || action == .pin || action == .delete else { return false }
+        return onAction?(action) ?? false
     }
 
     /// Opens the detail drawer from this row (double click, middle click, menu, keyboard).
@@ -193,12 +245,24 @@ final class LibraryInteractiveHostingView: ClipboardRowHitView {
 
     override func mouseDown(with event: NSEvent) {
         guard !redirectLeftClickIfNeeded(event) else { return }
-        if let action = hoverAction(for: event) {
+        if needsExplicitReveal, let point = hoverPoint(for: event),
+           let tool = LockedLibraryTool.hit(at: point, rowWidth: bounds.width) {
             Self.lastClickedRow = nil
-            if action == .copy || action == .queue { hover.confirm(action) }
+            setHovered(false)
+            switch tool {
+            case .pin: _ = perform(.pin)
+            case .inspect: openDetails()
+            }
+            return
+        }
+        if !needsExplicitReveal, let point = hoverPoint(for: event),
+           let action = LibraryCardActionLayout.action(at: point, rowWidth: bounds.width) {
+            Self.lastClickedRow = nil
+            if action == .copy || action == .queue {
+                if perform(action) { hover.confirm(action) }
+            }
             // Pinning, pasting, and deleting move rows or switch focus under a resting pointer.
-            else { setHovered(false) }
-            onAction?(action)
+            else { setHovered(false); _ = perform(action) }
             return
         }
         // AppKit's click count belongs to the event sequence, not this item:
@@ -211,13 +275,11 @@ final class LibraryInteractiveHostingView: ClipboardRowHitView {
         if isDoubleClick { openDetails() }
     }
 
-    private func hoverAction(for event: NSEvent) -> LibraryCardAction? {
+    private func hoverPoint(for event: NSEvent) -> CGPoint? {
         guard interactionEnabled, onAction != nil, hover.isHovered,
               let window, event.windowNumber == window.windowNumber else { return nil }
         let point = convert(event.locationInWindow, from: nil)
-        return LibraryCardActionLayout.action(
-            at: CGPoint(x: point.x, y: isFlipped ? point.y : bounds.height - point.y),
-            rowWidth: bounds.width)
+        return CGPoint(x: point.x, y: isFlipped ? point.y : bounds.height - point.y)
     }
 
     override func rightMouseDown(with event: NSEvent) {

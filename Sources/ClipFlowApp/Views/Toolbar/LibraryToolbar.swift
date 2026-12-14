@@ -54,22 +54,30 @@ struct FolioHeaderBar: View {
                 HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                        .foregroundStyle(searchFieldFocused ? FolioTheme.sageAccent(for: colorScheme)
+                                          : ClipFlowPalette.secondaryText(for: colorScheme))
+                        .accessibilityHidden(true)
 
-                    TextField("搜索叠卡、来源或标签…", text: $store.searchText)
+                    TextField("搜索内容、来源或标签…", text: $store.searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: ClipFlowType.body))
                         .focused($searchFieldFocused)
+                        .accessibilityLabel("搜索内容、来源或标签")
                         .accessibilityIdentifier(LibrarySearchFocus.fieldIdentifier)
                         .background(LibrarySearchFieldAnchor(requestID: searchFocus.requestID, canClaim: canClaimSearchFocus))
 
                     if !store.searchText.isEmpty {
-                        Button { store.searchText = "" } label: {
+                        Button {
+                            store.searchText = ""
+                            if canClaimSearchFocus { searchFieldFocused = true }
+                        } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 12))
+                                .frame(width: 22, height: 26).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("清除搜索")
                         .help("清除搜索")
                     } else {
                         TactileKeycap(label: "⌘F")
@@ -81,8 +89,10 @@ struct FolioHeaderBar: View {
                 .background(FolioTheme.recessedWell(for: colorScheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
+                        .strokeBorder(searchFieldFocused ? FolioTheme.sageAccent(for: colorScheme)
+                                      : FolioTheme.hairline(for: colorScheme), lineWidth: searchFieldFocused ? 1.4 : 0.75)
                 )
+                .animation(reduceMotion ? nil : ClipFlowMotion.press, value: searchFieldFocused)
 
                 // [❐ 叠卡 | ☰ 清单] Segmented View Mode Switcher
                 HStack(spacing: 2) {
@@ -100,7 +110,7 @@ struct FolioHeaderBar: View {
                                 Text(mode.label)
                                     .font(.system(size: 11, weight: selected ? .semibold : .medium))
                             }
-                            .foregroundStyle(selected ? Color.primary : ClipFlowPalette.secondaryText(for: colorScheme))
+                            .foregroundStyle(selected ? FolioTheme.sageAccent(for: colorScheme) : ClipFlowPalette.secondaryText(for: colorScheme))
                             .padding(.horizontal, 9)
                             .frame(height: 24)
                             .background {

@@ -92,16 +92,15 @@ struct CardSelectionChrome: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let accent = FolioTheme.primaryAccent(for: colorScheme)
         RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
             .fill(isSelected ? palette.selectedRowFill : palette.rowFill)
             .overlay(RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
-                .strokeBorder(isSelected ? accent.opacity(0.70) : palette.rowBorder,
-                    lineWidth: isSelected ? 1.5 : 1))
+                .strokeBorder(isSelected ? FolioTheme.sageAccent(for: colorScheme).opacity(0.48) : palette.rowBorder.opacity(0.64),
+                    lineWidth: isSelected ? 1 : 0.65))
             .overlay(alignment: .leading) {
-                Capsule().fill(accent).frame(width: 3)
+                Capsule().fill(FolioTheme.sageAccent(for: colorScheme)).frame(width: 3, height: isSelected ? 24 : 6)
                     .opacity(isSelected ? 1 : 0)
-                    .padding(.vertical, 12).padding(.leading, 9)
+                    .padding(.leading, 9)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -128,17 +127,81 @@ struct LibrarySelectionChrome: View {
 }
 
 enum ClipboardCardSummary {
+    /// Both the printed and spoken card must respect the same reveal state, including rich tables.
+    @MainActor static func hiddenMessage(for item: ClipboardItem, store: ClipFlowStore) -> String? {
+        if item.isExpired() || item.needsExplicitReveal || item.secretPayloadUnavailable == true || store.unlockingItemID == item.id {
+            return store.displaySnippet(for: item)
+        }
+        guard !store.isRevealed(item) else { return nil }
+        return item.isImage ? "图片预览已隐藏" : "内容已隐藏"
+    }
+
+    @MainActor static func accessibilitySummary(for item: ClipboardItem, store: ClipFlowStore, fallback: String) -> String {
+        if let message = hiddenMessage(for: item, store: store) {
+            return "\(item.sourceApp)，\(item.kind.label)，\(message)，\(item.timeLabel)"
+        }
+        let summary = plainFirstLine(of: String(store.displayFullText(for: item).prefix(1200)))
+        let spoken = SpreadsheetPreview.spokenSummary(for: item) ?? (summary.isEmpty ? fallback : summary)
+        return "\(item.sourceApp)，\(SpreadsheetPreview.typeLabel(for: item))，\(spoken)，\(item.timeLabel)"
+    }
+
     /// First readable line, with Markdown markers removed so a heading is not shown as source.
     static func plainFirstLine(of text: String) -> String {
-        let stripped = text
-            .replacingOccurrences(of: #"(?m)^\s{0,3}#{1,6}\s+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?m)^\s*[-*+]\s+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"[*_`>#]+"#, with: "", options: .regularExpression)
-        for line in stripped.split(whereSeparator: \.isNewline) {
+        for line in text.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty { return String(trimmed) }
+            guard !trimmed.isEmpty else { continue }
+            return readableLine(trimmed[...], removeListMarker: true)
         }
         return ""
+    }
+
+    /// Only strip structural markers. Literal fragments such as #527966, -12.5,
+    /// file_name and the hash in a URL identify the copied text.
+    static func readableLine(_ line: Substring, removeListMarker: Bool) -> String {
+        var content = line
+        let hashes = content.prefix(7).prefix(while: { $0 == "#" }).count
+        if (1...6).contains(hashes), content.dropFirst(hashes).first == " " {
+            content = content.dropFirst(hashes).drop(while: { $0 == " " })
+        } else if removeListMarker, let first = content.first, "-*+>".contains(first),
+                  content.dropFirst().first == " " {
+            content = content.dropFirst().drop(while: { $0 == " " })
+        }
+        if content.count > 4, content.hasPrefix("**"), content.hasSuffix("**") {
+            content = content.dropFirst(2).dropLast(2)
+        }
+        return String(content.isEmpty ? line : content)
+    }
+}
+
+private struct LockedLibraryTools: View {
+    @ObservedObject var hover: RowHoverState
+    let pinned: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let layout = LibraryCardActionLayout.self
+        let accent = FolioTheme.sageAccent(for: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: ClipFlowLayout.controlRadius, style: .continuous)
+        HStack(spacing: layout.spacing) {
+            ForEach(LockedLibraryTool.allCases, id: \.self) { tool in
+                Image(systemName: tool == .pin ? (pinned ? "pin.slash" : "pin") : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: ClipFlowType.meta, weight: .medium))
+                    .foregroundStyle(tool == .pin ? ClipFlowPalette.secondaryText(for: colorScheme) : accent)
+                    .frame(width: LockedLibraryTool.buttonWidth, height: layout.buttonSize.height)
+                    .background(tool == .pin ? Color.primary.opacity(0.06) : accent.opacity(0.14), in: shape)
+                    .help(tool == .pin ? (pinned ? "取消置顶" : "置顶") : "查看详情")
+            }
+        }
+        .padding(layout.padding)
+        .background(FolioTheme.deckCardFill(depth: 0, for: colorScheme), in: shape)
+        .overlay(shape.strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1))
+        .padding(.trailing, layout.trailingInset)
+        .padding(.top, layout.topInset)
+        .opacity(hover.isHovered ? 1 : 0)
+        .offset(y: hover.isHovered || reduceMotion ? 0 : -2)
+        .animation(reduceMotion ? nil : ClipFlowMotion.fade, value: hover.isHovered)
+        .accessibilityHidden(true)
     }
 }
 
@@ -149,33 +212,40 @@ struct ClipboardCard: View {
     @ObservedObject var store: ClipFlowStore
     var hover: RowHoverState? = nil
     @Environment(\.colorScheme) private var colorScheme
-    @ViewState private var isSelected = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: item.kind == .image || item.kind == .code || showsTableGrid
-            ? LibraryCardLayout.blockSpacing : 6) {
-            metadata
-            if item.isImage {
+        let hiddenMessage = ClipboardCardSummary.hiddenMessage(for: item, store: store)
+        let grid = hiddenMessage == nil ? SpreadsheetPreview.grid(for: item) : nil
+        let type = grid == nil ? item.kind.label : SpreadsheetPreview.tableLabel
+        VStack(alignment: .leading, spacing: LibraryCardLayout.blockSpacing) {
+            metadata(type: type, hidden: hiddenMessage != nil)
+            if let hiddenMessage {
+                Label(hiddenMessage, systemImage: "lock.fill")
+                    .font(.system(size: ClipFlowType.body, weight: .medium))
+                    .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            } else if item.isImage {
                 imageContent
-            } else if let grid = tableGrid, showsTableGrid {
+            } else if let grid, grid.rows.count > 1 || grid.columnCount > 1 {
                 SpreadsheetGridView(grid: grid, style: .inline)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(6)
-                    .background(item.kind.tint.opacity(0.045), in: RoundedRectangle(cornerRadius: ClipFlowLayout.controlRadius, style: .continuous))
-                tags
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .padding(.horizontal, 4)
+                    .background(FolioTheme.recessedWell(for: colorScheme).opacity(0.56),
+                                in: RoundedRectangle(cornerRadius: ClipFlowLayout.controlRadius, style: .continuous))
             } else if item.kind == .code {
                 Text(String(store.displayFullText(for: item).prefix(1200)))
-                    .font(.system(size: ClipFlowType.meta, weight: .medium, design: .monospaced))
-                    .lineLimit(5).multilineTextAlignment(.leading)
+                    .font(.system(size: ClipFlowType.body, design: .monospaced))
+                    .lineSpacing(3).lineLimit(6).multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(.vertical, 2)
-                tags
+                    .padding(.vertical, 4)
+                    .background(FolioTheme.paperWell(code: true, scheme: colorScheme), in: RoundedRectangle(cornerRadius: 8))
             } else {
                 Text(summaryLine)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: 18, maxHeight: 18, alignment: .leading)
-                tags
+                    .foregroundStyle(FolioTheme.paperInk)
+                    .font(.system(size: ClipFlowType.cardTitle, weight: .medium))
+                    .lineSpacing(1).lineLimit(2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         }
         // Symmetric breathing room: 9pt from left edge | 3pt bar | 10pt to content.
@@ -184,32 +254,46 @@ struct ClipboardCard: View {
         .padding(.vertical, LibraryCardLayout.contentPadding)
         .frame(maxWidth: .infinity)
         .frame(height: LibraryCardLayout.height(for: item), alignment: .top)
-        .onReceive(store.historySelection.$itemID.map { $0 == item.id }.removeDuplicates()) {
-            if isSelected != $0 { isSelected = $0 }
-        }
+        .background(FolioTheme.paperWash(item.kind.tint), in: RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous))
         .overlay(alignment: .topTrailing) {
             if let hover {
-                LibraryCardActionBar(hover: hover, pasteStack: store.pasteStack, itemID: item.id, pinned: item.pinned)
+                if item.needsExplicitReveal {
+                    LockedLibraryTools(hover: hover, pinned: item.pinned)
+                } else {
+                    LibraryCardActionBar(hover: hover, pasteStack: store.pasteStack, itemID: item.id, pinned: item.pinned)
+                }
             }
         }
     }
 
-    private var metadata: some View {
-        HStack(spacing: 6) {
+    private func metadata(type: String, hidden: Bool) -> some View {
+        let tags = hidden || item.isImage ? "" : item.labels.filter {
+            $0 != item.sourceApp && $0 != item.kind.label && $0 != type && $0 != "受保护"
+        }.prefix(2).joined(separator: " · ")
+        return HStack(spacing: 6) {
             AppIconBadgeView(item: item, size: 15)
-            Text(item.sourceApp).lineLimit(1)
-            Text(SpreadsheetPreview.typeLabel(for: item))
+            Text(item.sourceApp).font(.system(size: ClipFlowType.meta, weight: .medium)).lineLimit(1)
+            Text(type)
                 .font(.system(size: ClipFlowType.mono, weight: .semibold))
                 .foregroundStyle(item.kind.labelColor(for: colorScheme))
                 .padding(.horizontal, 6).padding(.vertical, 2)
                 .background(item.kind.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .fixedSize()
             if item.pinned { Image(systemName: "pin.fill").foregroundStyle(ClipCategory.pinned.labelColor(for: colorScheme)) }
-            Spacer(minLength: 4)
-            if item.autoExpire && item.expiresAt != nil {
-                ExpiryCountdownRing(item: item, compact: true)
-            } else {
-                Text(item.timeLabel).lineLimit(1)
+            if !tags.isEmpty { Text(tags).lineLimit(1) }
+            if item.isSensitive {
+                Text(item.privacy == .standard ? "仅本机" : item.privacy.label)
+                    .foregroundStyle(ClipCategory.protected.labelColor(for: colorScheme)).fixedSize()
             }
+            Spacer(minLength: 4)
+            Group {
+                if item.autoExpire && item.expiresAt != nil {
+                    ExpiryCountdownRing(item: item, compact: true)
+                } else {
+                    Text(item.timeLabel).lineLimit(1).monospacedDigit()
+                }
+            }
+            .frame(minWidth: hover == nil ? nil : LibraryCardActionLayout.barSize.width, alignment: .trailing)
         }
         .font(.system(size: ClipFlowType.mono, weight: .medium))
         .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
@@ -225,7 +309,7 @@ struct ClipboardCard: View {
                 showsDimensionLabel: false, contentMode: .fit, insetPreview: false)
                 .frame(width: thumbWidth, height: thumbHeight)
             VStack(alignment: .leading, spacing: 6) {
-                Text(item.title).font(.system(size: ClipFlowType.cardTitle, weight: isSelected ? .semibold : .medium))
+                Text(item.title).font(.system(size: ClipFlowType.cardTitle, weight: .medium))
                     .lineLimit(2)
                 tags
             }
@@ -235,33 +319,15 @@ struct ClipboardCard: View {
     }
 
     private var tags: some View {
-        HStack(spacing: 6) {
-            Text(item.labels.filter { $0 != item.sourceApp }.prefix(2).joined(separator: " · "))
-                .lineLimit(1)
-            Spacer(minLength: 0)
-            if item.isSensitive {
-                Label(item.privacy.label, systemImage: "lock.fill")
-                    .foregroundStyle(item.privacy.color).lineLimit(1)
-            }
-        }
-        .font(.system(size: ClipFlowType.mono))
-        .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
-        .frame(height: 13)
+        Text(item.labels.filter { $0 != item.sourceApp && $0 != item.kind.label && $0 != "受保护" }.prefix(2).joined(separator: " · "))
+            .font(.system(size: ClipFlowType.meta))
+            .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+            .lineLimit(1)
     }
 
     private var summaryLine: String {
-        let line = ClipboardCardSummary.plainFirstLine(of: store.displayFullText(for: item))
+        let line = ClipboardCardSummary.plainFirstLine(of: String(store.displayFullText(for: item).prefix(1200)))
         return line.isEmpty ? displayedSnippet : line
-    }
-
-    private var tableGrid: SpreadsheetPreviewGrid? {
-        guard store.isRevealed(item) else { return nil }
-        return SpreadsheetPreview.grid(for: item)
-    }
-
-    private var showsTableGrid: Bool {
-        guard let tableGrid else { return false }
-        return tableGrid.rows.count > 1 || tableGrid.columnCount > 1
     }
 }
 

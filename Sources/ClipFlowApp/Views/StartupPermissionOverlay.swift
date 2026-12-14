@@ -2,6 +2,7 @@ import SwiftUI
 
 struct StartupPermissionOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @ObservedObject var store: ClipFlowStore
     let report: ClipFlowPermissionReport
     let palette: ClipFlowPalette
@@ -39,18 +40,24 @@ struct StartupPermissionOverlay: View {
                     .padding(.trailing, 5)
                 }
                 .frame(maxHeight: 430)
-                Text("跳过加密时，新私密文本仅暂存于内存。旧记录不会自动读取；如需转存，请右键「导入这条旧记录」，系统可能单独询问。")
+                Label(store.vault?.ready == true
+                      ? "新私密文本已加密。旧记录请右键单独导入，系统可能询问授权。"
+                      : "未启用加密时，新私密文本退出后不保留。旧记录不会自动读取。",
+                      systemImage: "info.circle")
                     .font(.system(size: 11)).foregroundStyle(secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack {
+                HStack(spacing: 12) {
                     Button("重新检测") { store.rerunPermissionCheck() }
                         .buttonStyle(.borderless).disabled(busy)
                     Spacer()
-                    Button(store.initialSetupPending ? "完成设置" : "完成") {
+                    if store.initialSetupPending {
+                        Text("稍后可在设置中修改").font(.system(size: 11)).foregroundStyle(secondary)
+                    }
+                    Button(store.initialSetupPending ? "开始使用" : "完成") {
                         store.dismissStartupPermissionReport()
                     }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(FolioButtonStyle(prominence: .tonalAccent, height: 32,
+                    .buttonStyle(FolioButtonStyle(prominence: .primary, height: 32,
                                                  horizontalPadding: 16, cornerRadius: 9))
                     .disabled(busy)
                 }
@@ -96,6 +103,7 @@ struct StartupPermissionOverlay: View {
             }
         }
         .padding(.vertical, 9)
+        .animation(reduced ? nil : ClipFlowMotion.fade, value: active)
         .accessibilityElement(children: .contain)
     }
 }

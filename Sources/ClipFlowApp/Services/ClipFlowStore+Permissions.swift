@@ -21,7 +21,7 @@ extension ClipFlowStore {
     func rebuildPermissionCenter() {
         let ax = accessibilityTrusted == true
         let ready = vault?.ready == true
-        var vaultDetail = "在系统钥匙串中读写 ClipFlow 专属密钥，用于在本机加密保存私密剪贴文本。新记录无需逐条授权。"
+        var vaultDetail = "在钥匙串读写剪流专属密钥。本机加密保存私密文本，新记录无需逐条授权。"
         if ready {
             vaultDetail = "已启用本机加密。新私密文本共用一个专属密钥，不读取其他 App 的密码。"
         } else if vaultConfigured {
@@ -36,7 +36,7 @@ extension ClipFlowStore {
                 icon: "key.fill", status: ready ? .granted : .needsAttention, feature: .privateHistory,
                 actionTitle: ready ? nil : (vaultConfigured ? "解锁" : "启用加密")),
             ClipFlowPermissionItem(title: "辅助功能", detail: ax
-                ? "允许将所选内容粘贴到目标应用。" : "用于自动粘贴。可在系统设置 → 隐私与安全性 → 辅助功能中允许，跳过后可手动粘贴。",
+                ? "允许将所选内容粘贴到目标应用。" : "自动粘贴需在系统设置 → 隐私与安全性 → 辅助功能中允许。未授权可手动粘贴。",
                 icon: "figure.wave.circle", status: ax ? .granted : .needsAttention,
                 feature: .accessibility, actionTitle: ax ? nil : (requestedAccessibility ? "系统设置" : "去授权")),
             clipboard,

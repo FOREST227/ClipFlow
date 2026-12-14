@@ -98,7 +98,9 @@ private struct FolioButtonBody: View {
                     )
                 }
             }
-            .overlay(shape.strokeBorder(borderColor, lineWidth: prominence == .primary ? 0 : 1))
+            .overlay(shape.strokeBorder(borderColor, lineWidth: prominence == .primary ? 0 : 0.75))
+            .background(shape.fill(baseFill).offset(y: configuration.isPressed || reduceMotion ? 0 : 1.5)
+                .opacity(prominence == .primary ? 0.55 : 0))
             .offset(y: reduceMotion ? 0 : (configuration.isPressed ? 1 : (isHovered ? -1 : 0)))
             .scaleEffect(reduceMotion || !configuration.isPressed ? 1 : ClipFlowMotion.pressScale)
             .contentShape(shape)
@@ -221,6 +223,23 @@ private struct FolioSwitchTrackView: View {
 // MARK: - Calm Folio Color Tokens (Warm Rice-Paper Linen & Quiet Graphite)
 
 enum FolioTheme {
+    static func paperEdge(for scheme: ColorScheme) -> LinearGradient {
+        let dark = scheme == .dark
+        return LinearGradient(colors: [.white.opacity(dark ? 0.22 : 0.86), .clear,
+                                       .black.opacity(dark ? 0.32 : 0.12)],
+                              startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+
+    static func paperWash(_ tint: Color) -> LinearGradient {
+        LinearGradient(colors: [tint.opacity(0.085), .clear], startPoint: .topLeading, endPoint: .center)
+    }
+
+    static func paperWell(code: Bool, scheme: ColorScheme) -> Color {
+        recessedWell(for: scheme).opacity(code ? 0.54 : 0)
+    }
+
+    static var paperInk: Color { Color.primary.opacity(0.88) }
+
     /// Outer gutter behind protruding spine tabs.
     static func spineGutter(for scheme: ColorScheme) -> Color {
         scheme == .dark
@@ -465,7 +484,7 @@ struct ExpiryCountdownRing: View {
         if item.autoExpire, let expiresAt = item.expiresAt {
             TimelineView(.periodic(from: .now, by: 1.0)) { context in
                 let remaining = max(0, expiresAt.timeIntervalSince(context.date))
-                let total = max(1, expiresAt.timeIntervalSince(item.captureTimestamp))
+                let total = max(1, expiresAt.timeIntervalSince(item.protectionStartedAt))
                 let progress = min(1, max(0, remaining / total))
                 let label = Self.format(seconds: Int(ceil(remaining)))
                 let accent = ClipCategory.protected.labelColor(for: colorScheme)
@@ -563,7 +582,7 @@ struct FolioSpineTabsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    nonisolated static let spineWidth: CGFloat = 42
+    nonisolated static let spineWidth: CGFloat = 52
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
@@ -574,6 +593,7 @@ struct FolioSpineTabsView: View {
                 spineButton(
                     title: category.shortTitle,
                     count: store.count(for: category),
+                    icon: category.icon,
                     fill: active
                         ? FolioTheme.folioPage(for: colorScheme)
                         : FolioTheme.spineTabFill(for: category, scheme: colorScheme),
@@ -595,6 +615,7 @@ struct FolioSpineTabsView: View {
             spineButton(
                 title: "片段",
                 count: store.snippets.count,
+                icon: "folder",
                 fill: snippetsSelected
                     ? FolioTheme.folioPage(for: colorScheme)
                     : FolioTheme.spineTabFill(for: .pinned, scheme: colorScheme),
@@ -657,6 +678,44 @@ struct FolioSpineTabsView: View {
     }
 }
 
+/// React to a committed insert only. The animation carries no clipboard text.
+private struct FilingFeedback: ViewModifier {
+    let count: Int?
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var previous: Int?
+    @State private var ticket = 0
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .top) {
+            if ticket != 0 && !reduced {
+                RoundedRectangle(cornerRadius: 1.5).fill(Color.primary)
+                    .frame(width: 9, height: 6)
+                    .modifier(FileSlip())
+                    .id(ticket)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onAppear { previous = count }
+        .onChangeBackward(of: count) {
+            if let count, let previous, count > previous, !reduced { ticket += 1 }
+            previous = count
+        }
+    }
+
+    private struct FileSlip: ViewModifier {
+        @State private var landed = false
+        func body(content: Content) -> some View {
+            content.rotationEffect(.degrees(landed ? 0 : -14))
+                .offset(y: landed ? 3 : -10)
+                .opacity(landed ? 0 : 0.9)
+                .onAppear {
+                    withAnimation(.timingCurve(0.32, 0, 0.22, 1, duration: 0.32)) { landed = true }
+                }
+        }
+    }
+}
+
 private struct FolioSpineTabItem: View {
     let title: String
     let count: Int?
@@ -672,70 +731,38 @@ private struct FolioSpineTabItem: View {
     @State private var isHovered = false
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let titleColor: Color = {
-            if isSelected {
-                return isDark ? Color.white : Color.primary
-            }
-            if isHovered {
-                return isDark ? Color.white.opacity(0.96) : Color.primary
-            }
-            return isDark ? Color.white.opacity(0.84) : ClipFlowPalette.secondaryText(for: colorScheme)
-        }()
-        let countColor: Color = {
-            if isDark {
-                return isSelected ? accent : accent.opacity(0.88)
-            }
-            return isSelected ? accent : ClipFlowPalette.secondaryText(for: colorScheme).opacity(0.82)
-        }()
-
+        let ink = isSelected ? Color.white : ClipFlowPalette.secondaryText(for: colorScheme)
+        let face = isSelected ? FolioTheme.primaryAccent(for: colorScheme) : fill.opacity(isHovered ? 1 : 0.48)
         Button(action: action) {
-            VStack(spacing: 2) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(.system(size: ClipFlowType.meta, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(titleColor)
+            VStack(spacing: 4) {
+                Image(systemName: icon ?? "doc")
+                    .modifier(FilingFeedback(count: icon == "folder" ? count : nil))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isSelected ? .white : accent)
+                    .frame(height: 15)
+                HStack(spacing: 3) {
+                    Text(title).font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    if let count, count > 0 {
+                        Text(count > 999 ? "999+" : String(count)).font(.system(size: 10, weight: .medium)).monospacedDigit()
+                            .foregroundStyle(ink.opacity(isSelected ? 0.93 : 0.88))
+                    }
                 }
-                Text(title)
-                    .font(.system(size: ClipFlowType.meta, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(titleColor)
-                    .lineLimit(1)
-                if let count, count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: ClipFlowType.mono, weight: isSelected ? .semibold : .medium, design: .monospaced))
-                        .foregroundStyle(countColor)
-                }
+                .lineLimit(1).minimumScaleFactor(0.9)
+                .foregroundStyle(ink)
             }
-            .padding(.leading, isSelected ? 2 : 0)
-            .frame(width: isSelected ? FolioSpineTabsView.spineWidth : (isHovered ? FolioSpineTabsView.spineWidth - 3 : FolioSpineTabsView.spineWidth - 5), height: 42)
-            .background(FolioSpineTabShape(radius: 9).fill(fill))
+            .frame(width: FolioSpineTabsView.spineWidth, height: 44)
+            .background(FolioSpineTabShape(radius: 10).fill(face)
+                .shadow(color: .black.opacity(isSelected ? 0.14 : 0), radius: 3, x: -1, y: 2))
             .overlay(alignment: .leading) {
-                if isSelected {
-                    Capsule(style: .continuous)
-                        .fill(accent)
-                        .frame(width: 3, height: 22)
-                        .padding(.leading, 3)
-                }
+                Capsule().fill(accent).frame(width: 2, height: 14)
+                    .opacity(isSelected ? 0 : (isHovered ? 1 : 0.48))
+                    .padding(.leading, 4).allowsHitTesting(false)
             }
-            .overlay {
-                if isHovered && !isSelected {
-                    FolioSpineTabShape(radius: 9)
-                        .fill(Color.primary.opacity(isDark ? 0.08 : 0.04))
-                }
-            }
-            .overlay(
-                FolioSpineTabOpenBorder(radius: 9)
-                    .stroke(
-                        isSelected
-                            ? (isDark ? accent.opacity(0.65) : FolioTheme.strongHairline(for: colorScheme))
-                            : (isHovered ? FolioTheme.strongHairline(for: colorScheme) : (isDark ? accent.opacity(0.24) : FolioTheme.hairline(for: colorScheme))),
-                        lineWidth: 1
-                    )
-            )
-            // Overlap the Folio sheet's 1pt leading border when active so tab + page join seamlessly.
-            .offset(x: isSelected ? 1.5 : 0)
-            .contentShape(FolioSpineTabShape(radius: 9))
-            .animation(reduceMotion ? nil : .easeOut(duration: isHovered ? 0.15 : 0.12), value: isHovered)
+            .overlay(FolioSpineTabOpenBorder(radius: 10)
+                .stroke(isSelected ? .clear : FolioTheme.hairline(for: colorScheme).opacity(0.44), lineWidth: 0.6))
+            .offset(x: reduceMotion ? 0 : (!isSelected && isHovered ? -2 : 0))
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : ClipFlowMotion.paperHover, value: isHovered)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -759,17 +786,18 @@ struct PasteStackTrayView: View {
         if !queued.isEmpty || pasteStack.autoCollectEnabled {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
-                    Image(systemName: pasteStack.autoCollectEnabled ? "tray.and.arrow.down.fill" : "square.stack.3d.down.right")
+                    Image(systemName: "square.stack.3d.down.right")
                         .font(.system(size: ClipFlowType.meta, weight: .semibold))
                         .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
-                    Text("顺序粘贴")
+                    Text(queued.isEmpty ? "顺序粘贴" : "待贴 \(queued.count)")
                         .font(.system(size: ClipFlowType.meta, weight: .semibold))
+                        .monospacedDigit()
                         .foregroundStyle(Color.primary.opacity(0.88))
                 }
                 .fixedSize()
 
                 if queued.isEmpty {
-                    Text("自动加入中：新复制的内容将按 ①→②→③ 排队")
+                    Text("新复制的内容会自动排到队尾")
                         .font(.system(size: ClipFlowType.meta))
                         .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
                         .lineLimit(1)
@@ -781,7 +809,7 @@ struct PasteStackTrayView: View {
                             pasteStack.autoCollectEnabled = false
                         }
                     } label: {
-                        Text("关闭自动加入")
+                        Text("停止自动入队")
                     }
                     .buttonStyle(FolioButtonStyle(
                         prominence: .tonalAccent,
@@ -796,13 +824,15 @@ struct PasteStackTrayView: View {
                                 HStack(spacing: 5) {
                                     Text("\(index + 1)")
                                         .font(.system(size: ClipFlowType.mono, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(FolioTheme.sageAccent(for: colorScheme))
-                                        .frame(width: 15, height: 15)
-                                        .background(FolioTheme.sageAccent(for: colorScheme).opacity(0.14), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        .frame(minWidth: 16, minHeight: 16)
+                                        .foregroundStyle(index == 0 ? .white : ClipFlowPalette.secondaryText(for: colorScheme))
+                                        .background(index == 0 ? FolioTheme.primaryAccent(for: colorScheme) : Color.clear,
+                                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        .accessibilityLabel(index == 0 ? "下一条" : "第 \(index + 1) 条")
                                     Text(Self.shortLabel(for: item, store: store))
                                         .font(.system(size: ClipFlowType.meta, weight: .medium))
                                         .lineLimit(1)
-                                        .frame(maxWidth: 108)
+                                        .frame(maxWidth: 96, alignment: .leading)
                                     Button {
                                         withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
                                             pasteStack.remove(item.id)
@@ -810,50 +840,49 @@ struct PasteStackTrayView: View {
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: ClipFlowType.mono - 1, weight: .bold))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
+                                            .frame(width: 20, height: 24).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    .help("移出排队")
+                                    .help("移出队列")
+                                    .accessibilityLabel("移出第 \(index + 1) 条")
                                 }
-                                .padding(.horizontal, 7)
+                                .padding(.leading, 4)
+                                .padding(.trailing, 2)
                                 .frame(height: 24)
                                 .background(FolioTheme.deckCardFill(depth: 0, for: colorScheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1))
-
-                                if index + 1 < queued.count {
-                                    Image(systemName: "arrow.right")
-                                        .font(.system(size: ClipFlowType.mono, weight: .medium))
-                                        .foregroundStyle(.tertiary)
-                                }
+                                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(index == 0 ? FolioTheme.sageAccent(for: colorScheme).opacity(0.55)
+                                                     : FolioTheme.hairline(for: colorScheme), lineWidth: 0.8))
                             }
                         }
                     }
 
-                    Spacer(minLength: 4)
-
-                    Button {
-                        withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
-                            pasteStack.autoCollectEnabled.toggle()
+                    Menu {
+                        Toggle("自动入队", isOn: $pasteStack.autoCollectEnabled)
+                        if let id = pasteStack.manualHead, store.item(withID: id) != nil {
+                            Button("已手动粘贴，移出队首") { pasteStack.advance(id) }
+                        } else if let id = pasteStack.lastAdvanced, store.item(withID: id) != nil {
+                            Button("放回上一条") { pasteStack.undoAdvance() }
+                                .disabled(pasteStack.queuedIDs.count >= pasteStack.maxCapacity)
                         }
+                        Divider()
+                        Button("清空待贴队列", role: .destructive) { pasteStack.clear() }
                     } label: {
-                        Image(systemName: pasteStack.autoCollectEnabled ? "tray.and.arrow.down.fill" : "tray.and.arrow.down")
-                            .font(.system(size: ClipFlowType.meta, weight: .semibold))
-                            .foregroundStyle(pasteStack.autoCollectEnabled ? FolioTheme.sageAccent(for: colorScheme) : ClipFlowPalette.secondaryText(for: colorScheme))
-                    }
-                    .buttonStyle(.plain)
-                    .help(pasteStack.autoCollectEnabled ? "关闭自动加入" : "开启自动加入")
-
-                    Button {
-                        withAnimation(reduceMotion ? nil : ClipFlowMotion.fade) {
-                            pasteStack.clear()
+                        HStack(spacing: 4) {
+                            if pasteStack.autoCollectEnabled { Image(systemName: "checkmark") }
+                            Text(pasteStack.autoCollectEnabled ? "自动入队" : "队列")
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                         }
-                    } label: {
-                        Image(systemName: "xmark.circle")
-                            .font(.system(size: ClipFlowType.body))
-                            .foregroundStyle(.secondary)
+                        .font(.system(size: ClipFlowType.meta, weight: .medium))
+                        .foregroundStyle(pasteStack.autoCollectEnabled ? FolioTheme.sageAccent(for: colorScheme)
+                                             : ClipFlowPalette.secondaryText(for: colorScheme))
+                        .frame(height: 26).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .help("清空排队")
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("管理自动入队和待贴队列")
+                    .accessibilityLabel("队列选项")
+                    .accessibilityValue(pasteStack.autoCollectEnabled ? "自动入队已开启" : "自动入队已关闭")
 
                     // Tonal-accent secondary prominence so the screen keeps strictly ONE filled primary button ("粘贴 ↩").
                     Button(action: onPasteNext) {
@@ -865,7 +894,8 @@ struct PasteStackTrayView: View {
                         horizontalPadding: 10,
                         cornerRadius: 7
                     ))
-                    .help("发出粘贴请求后移出队首；失败时保留")
+                    .fixedSize()
+                    .help("粘贴第 1 条。发送失败时保留队首")
                 }
             }
             .padding(.horizontal, 12)
@@ -875,18 +905,18 @@ struct PasteStackTrayView: View {
                 RoundedRectangle(cornerRadius: ClipFlowLayout.controlRadius, style: .continuous)
                     .strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
             )
-            .transition(.opacity.combined(with: .move(edge: .top)))
+            .transition(reduceMotion ? .identity : .asymmetric(
+                insertion: .opacity.combined(with: .offset(y: -6)), removal: .opacity))
         }
     }
 
     static func shortLabel(for item: ClipboardItem, store: ClipFlowStore) -> String {
-        if item.isSensitive && !store.isRevealed(item) {
-            return "敏感记录"
-        }
+        // Background surfaces never repeat text revealed inside the full card.
+        if item.isSensitive { return "敏感记录" }
         if item.isImage {
             return item.title
         }
-        let first = ClipboardCardSummary.plainFirstLine(of: store.displayFullText(for: item))
+        let first = ClipboardCardSummary.plainFirstLine(of: String(store.displayFullText(for: item).prefix(320)))
         return first.isEmpty ? item.title : first
     }
 }
@@ -918,7 +948,7 @@ struct PasteStackSubheaderToggle: View {
                 .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1))
             }
             .buttonStyle(.plain)
-            .help("开启顺序粘贴：自动将新复制的内容按 ①→②→③ 排队依次粘贴")
+            .help("开启顺序粘贴，新复制的内容将按顺序自动入队")
         }
     }
 }
@@ -936,11 +966,12 @@ struct TactileKeycap: View {
             .foregroundStyle(ClipFlowPalette.secondaryText(for: colorScheme))
             .padding(.horizontal, 5)
             .frame(minWidth: 20, minHeight: 18)
-            .background(FolioTheme.deckCardFill(depth: 0, for: colorScheme), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 0, x: 0, y: 1)
+            .background {
+                let key = RoundedRectangle(cornerRadius: 5, style: .continuous)
+                key.fill(FolioTheme.strongHairline(for: colorScheme)).offset(y: 1.5)
+                key.fill(FolioTheme.deckCardFill(depth: 0, for: colorScheme))
+                    .overlay(key.strokeBorder(FolioTheme.hairline(for: colorScheme), lineWidth: 0.75))
+            }
+            .fixedSize()
     }
 }

@@ -165,7 +165,9 @@ struct InspectorActionFlow<Content: View>: View {
             if #available(macOS 13, *) {
                 wrapping
             } else {
-                VStack(alignment: .leading, spacing: InspectorActionMetrics.lineSpacing) {
+                // macOS 12 has no Layout protocol. The compact command set fits one
+                // row at the supported 348 pt HUD width, keeping the preview visible.
+                HStack(spacing: InspectorActionMetrics.spacing) {
                     ForEach(commands, id: \.id) { command in
                         content(command).fixedSize()
                     }

@@ -30,6 +30,7 @@ struct LibraryInspectorOverlay: View {
     var useBinderExtractMotion = false
     var onPasteAction: (() -> Void)? = nil
     var onPastePlainAction: (() -> Void)? = nil
+    var onOpenProtected: (() -> Void)? = nil
     var sourceRectInWindow: CGRect? = nil
     var motion: InspectorMotionProgress? = nil
     @ViewState private var destinationRectInWindow: CGRect = .zero
@@ -43,25 +44,11 @@ struct LibraryInspectorOverlay: View {
     private var showsSpreadsheetText: Bool {
         SpreadsheetClipboard.hasTabularData(item) || item.labels.contains("表格")
     }
-    private var tableGrid: SpreadsheetPreviewGrid? {
-        guard !item.isSensitive || store.isRevealed(item) else { return nil }
-        return SpreadsheetPreview.grid(for: item)
-    }
-    private var showsTableGrid: Bool {
-        guard let tableGrid else { return false }
-        return tableGrid.rows.count > 1 || tableGrid.columnCount > 1
-    }
-    private var heading: String {
-        if item.isSensitive && !store.isRevealed(item) { return "受保护的敏感内容" }
-        return SpreadsheetPreview.title(for: item)
-    }
-    private var markdownAvailable: Bool {
-        (!item.isSensitive || store.isRevealed(item)) && DetailTextFormat.isMarkdown(store.displayFullText(for: item))
-    }
+    private var concealed: Bool { item.isSensitive && !store.isRevealed(item) }
     @ViewState private var showsInfo = false
     @ViewState private var copyFeedback: String?
     @ViewState private var measuredFooterHeight: CGFloat = 0
-    @ViewState private var confirmsDelete = false
+    @ViewState private var deleteTarget: ClipboardItem?
 
     private var unifiedWellColor: Color {
         textColorScheme == .dark
@@ -81,6 +68,7 @@ struct LibraryInspectorOverlay: View {
          maxHeight: CGFloat, contentWidth: CGFloat = 438, compactShadow: Bool = false,
          useBinderExtractMotion: Bool = false,
          onPasteAction: (() -> Void)? = nil, onPastePlainAction: (() -> Void)? = nil,
+         onOpenProtected: (() -> Void)? = nil,
          sourceRectInWindow: CGRect? = nil,
          motion: InspectorMotionProgress? = nil,
          preferMarkdownPreview: Bool = false, onClose: @escaping () -> Void) {
@@ -93,46 +81,60 @@ struct LibraryInspectorOverlay: View {
         self.useBinderExtractMotion = useBinderExtractMotion
         self.onPasteAction = onPasteAction
         self.onPastePlainAction = onPastePlainAction
+        self.onOpenProtected = onOpenProtected
         self.sourceRectInWindow = sourceRectInWindow
         self.motion = motion
         _showsMarkdownPreview = State(initialValue: preferMarkdownPreview)
         self.onClose = onClose
     }
 
-    private let drawerHeaderHeight: CGFloat = 84
+    private var inset: CGFloat { contentWidth < 360 ? 12 : 16 }
+    private var previewWidth: CGFloat { max(1, contentWidth - 2 * inset) }
+    private let previewGap: CGFloat = 8
     private var drawerFooterHeight: CGFloat {
         if measuredFooterHeight > 1 { return measuredFooterHeight }
-        return PlainTextPaste.hasRichText(item) ? 136 : 96
+        return item.isSensitive ? 96 : 60
     }
-    private var drawerHeight: CGFloat {
-        if item.isImage || item.kind == .code || markdownAvailable { return maxHeight }
-        if showsTableGrid, let tableGrid { return tableDrawerHeight(for: tableGrid) }
-        let font = NSFont.systemFont(ofSize: 13)
-        let bounds = (store.displayFullText(for: item) as NSString).boundingRect(
-            with: CGSize(width: max(160, contentWidth - 64), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
-        return min(maxHeight, drawerHeaderHeight + max(64, ceil(bounds.height) + 24) + drawerFooterHeight + 24)
-    }
-    private var drawerBodyHeight: CGFloat { max(64, drawerHeight - drawerHeaderHeight - drawerFooterHeight - 24) }
-    private var previewHeight: CGFloat { drawerBodyHeight }
 
     /// A short sheet stays about as tall as its rows. A long sheet stops at the pane and scrolls.
-    private func tableDrawerHeight(for grid: SpreadsheetPreviewGrid) -> CGFloat {
-        let caption: CGFloat = grid.overflowCaption == nil ? 0 : 26
-        let gridBlock = CGFloat(grid.rows.count) * 34 + 20 + caption
-        let natural = drawerHeaderHeight + gridBlock + drawerFooterHeight + 24
-        return min(maxHeight, max(240, natural))
+    private func naturalPreviewHeight(text: String, grid: SpreadsheetPreviewGrid?, usesRenderer: Bool) -> CGFloat {
+        if concealed { return 174 }
+        if item.isImage {
+            guard let width = item.imageWidth, let height = item.imageHeight,
+                  width > 0, height > 0, width.isFinite, height.isFinite else { return maxHeight }
+            // The image canvas has an 8-point margin on every edge at its initial zoom.
+            return max(164, ceil((previewWidth - 16) * CGFloat(height / width)) + 16)
+        }
+        if let grid {
+            let caption: CGFloat = grid.overflowCaption == nil ? 0 : 26
+            return max(96, CGFloat(grid.rows.count) * 34 + 20 + caption)
+        }
+        if usesRenderer { return maxHeight }
+        let font = NSFont.systemFont(ofSize: 13)
+        let bounds = (text as NSString).boundingRect(
+            with: CGSize(width: max(160, previewWidth - 28), height: maxHeight),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        let lines = max(1, ceil(bounds.height / (font.ascender - font.descender + font.leading)))
+        return max(72, ceil(bounds.height) + 28 + (lines - 1) * 4)
     }
 
     var body: some View {
         // Build rich content and measure text once per content/state change, not per animation tick.
-        let height = drawerHeight
-        let bodyHeight = max(64, height - drawerHeaderHeight - drawerFooterHeight - 24)
+        let displayText = item.isImage || concealed ? "" : store.displayFullText(for: item)
+        let table = concealed ? nil : SpreadsheetPreview.grid(for: item)
+        let grid: SpreadsheetPreviewGrid? = table.flatMap { $0.rows.count > 1 || $0.columnCount > 1 ? $0 : nil }
+        let markdown = grid == nil && !displayText.isEmpty && DetailTextFormat.isMarkdown(displayText)
+        let usesRenderer = grid == nil && !concealed && (item.kind == .code || markdown)
+        let secondRow = markdown && contentWidth < 500
+        let headerHeight: CGFloat = secondRow ? 98 : 62
         let footerHeight = drawerFooterHeight
-        let header = drawerHeader
-        let preview = drawerPreview
-        let actions = drawerActions
-        let info = drawerInfo
+        let reserved = headerHeight + footerHeight + previewGap
+        let desired = naturalPreviewHeight(text: displayText, grid: grid, usesRenderer: usesRenderer)
+        let height = min(maxHeight, desired + reserved)
+        let bodyHeight = max(1, height - reserved)
+        let header = drawerHeader(table: table, usesRenderer: usesRenderer, markdown: markdown, secondRow: secondRow)
+        let preview = drawerPreview(text: displayText, grid: grid, usesRenderer: usesRenderer, markdown: markdown, height: bodyHeight)
+        let footer = drawerFooter
         return InspectorMotionSurface(motion: motion ?? .settled, reduceMotion: reduceMotion,
             reduceTransparency: reduceTransparency) { frame in
             let destination = CGRect(x: destinationRectInWindow.minX, y: destinationRectInWindow.minY,
@@ -143,29 +145,47 @@ struct LibraryInspectorOverlay: View {
                 footerHeight: footerHeight, reduceMotion: true)
             let p = min(1, max(0, frame.progress))
             let easeOut = 1 - pow(1 - p, 3)
-            let transform: InspectorShellTransform = useBinderExtractMotion
-                ? InspectorShellTransform(
+            let returning = motion?.fanReturn
+            let landing = returning?.frame(at: p, reduced: reduceMotion)
+            let transform: InspectorShellTransform
+            if let returning, let landing {
+                transform = returning.transform(for: landing, destination: destination, reduced: reduceMotion)
+            } else if useBinderExtractMotion {
+                transform = InspectorShellTransform(
                     scaleX: reduceMotion ? 1 : (0.945 + 0.055 * easeOut),
                     scaleY: reduceMotion ? 1 : (0.945 + 0.055 * easeOut),
                     offset: CGSize(width: 0, height: reduceMotion ? 0 : 48 * (1 - easeOut))
                 )
-                : InspectorShellTransform.resolve(progress: frame.progress,
+            } else {
+                transform = InspectorShellTransform.resolve(progress: p,
                     sourceRectInWindow: sourceRectInWindow, destinationRectInWindow: destination,
                     reduceMotion: reduceMotion)
+            }
             let coverRect = CGRect(x: drawer.shellRect.minX, y: drawer.coverTop,
                 width: drawer.shellRect.width, height: drawer.coverHeight)
-            let coverOpacity = useBinderExtractMotion
+            let coverOpacity = landing?.paper ?? (useBinderExtractMotion
                 ? (reduceMotion ? p : min(1, p * 3.0))
-                : (reduceMotion ? frame.progress : min(1, frame.progress / 0.10))
-            let headerOpacity = useBinderExtractMotion ? coverOpacity : frame.chromeOpacity
-            let bodyOpacity = useBinderExtractMotion ? coverOpacity : frame.contentOpacity
+                : (reduceMotion ? frame.progress : min(1, frame.progress / 0.10)))
+            let headerOpacity = landing?.header ?? (useBinderExtractMotion ? coverOpacity : frame.chromeOpacity)
+            let bodyOpacity = landing?.content ?? (useBinderExtractMotion ? coverOpacity : frame.contentOpacity)
+            let inkScaleY = landing?.inkScaleY(for: transform) ?? 1
+            // Use the same normalized depth on both sides of an interrupted return.
+            let light = reduceMotion ? CGFloat(1) : (landing?.depth ?? FanInspectorReturn.openingDepth(p))
+            let lipTravel = reduceMotion ? CGFloat(0) : 6 * (1 - light)
             let bodyOffsetY = useBinderExtractMotion ? 0 : frame.contentOffsetY
 
             return ZStack(alignment: .topLeading) {
-                DetailGlassBackground(cornerRadius: ClipFlowLayout.overlayRadius, compactShadow: compactShadow)
+                DetailGlassBackground(cornerRadius: ClipFlowLayout.overlayRadius, compactShadow: compactShadow, elevation: light)
                     .overlay(
                         RoundedRectangle(cornerRadius: ClipFlowLayout.overlayRadius, style: .continuous)
-                            .strokeBorder(FolioTheme.primaryAccent(for: textColorScheme).opacity(0.45), lineWidth: 1.25)
+                            .fill(FolioTheme.deckCardFill(depth: 0, for: textColorScheme))
+                            .overlay(RoundedRectangle(cornerRadius: ClipFlowLayout.overlayRadius, style: .continuous)
+                                .fill(FolioTheme.paperWash(item.kind.tint)))
+                            .allowsHitTesting(false)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClipFlowLayout.overlayRadius, style: .continuous)
+                            .strokeBorder(FolioTheme.sageAccent(for: textColorScheme).opacity(0.30), lineWidth: 0.9)
                     )
                     .frame(width: drawer.shellRect.width, height: drawer.shellRect.height)
                     .position(x: drawer.shellRect.midX, y: drawer.shellRect.midY)
@@ -173,49 +193,39 @@ struct LibraryInspectorOverlay: View {
 
                 ZStack(alignment: .topLeading) {
                     header
-                        .padding(20)
-                        .frame(width: contentWidth, alignment: .topLeading)
+                        .padding(.horizontal, inset)
+                        .frame(width: contentWidth, height: headerHeight, alignment: .leading)
+                        .scaleEffect(x: 1, y: inkScaleY)
                         .opacity(headerOpacity)
-                    VStack(alignment: .leading, spacing: 8) { preview }
-                        .frame(width: max(1, contentWidth - 40), height: bodyHeight, alignment: .top)
+                    preview
+                        .frame(width: previewWidth, height: bodyHeight, alignment: .topLeading)
+                        .scaleEffect(x: 1, y: inkScaleY)
+                        .background(InspectorFrameReader(name: "ClipFlowInspector.preview"))
                         .opacity(bodyOpacity)
-                        .offset(x: 20, y: drawerHeaderHeight + bodyOffsetY)
+                        .offset(x: inset, y: headerHeight + bodyOffsetY)
                 }
                 .frame(width: contentWidth, height: height, alignment: .topLeading)
                 .mask(Path(roundedRect: drawer.shellRect, cornerRadius: ClipFlowLayout.overlayRadius))
 
                 ZStack(alignment: .topLeading) {
-                    InspectorDrawerCoverShape(lipDepth: drawer.lipDepth)
-                        .path(in: coverRect)
-                        .fill(ClipFlowPalette.inspectorCover(for: textColorScheme))
-                    VStack(alignment: .leading, spacing: ClipFlowLayout.space8) {
-                        if item.isSensitive {
-                            Label(item.autoExpire ? "仅本地保存 · 复制 5 分钟后过期" : "受保护内容 · 仅本地保存", systemImage: "lock.shield")
-                                .font(.system(size: 10)).foregroundStyle(item.kind.labelColor(for: textColorScheme))
-                        }
-                        actions
-                        if let copyFeedback {
-                            Text(copyFeedback).font(.system(size: 10))
-                                .foregroundStyle(ClipFlowPalette.secondaryText(for: textColorScheme))
-                                .lineLimit(1).help(copyFeedback)
-                        }
-                        info
-                    }
-                    .padding(.bottom, ClipFlowLayout.space8)
-                    .background(GeometryReader { proxy in
-                        Color.clear.preference(key: InspectorFooterHeightKey.self, value: proxy.size.height + ClipFlowLayout.space16)
-                    })
-                    .opacity(bodyOpacity)
-                    .allowsHitTesting(frame.contentOpacity > 0.8)
-                    .accessibilityHidden(frame.contentOpacity <= 0.8)
-                    .frame(width: max(1, contentWidth - 24), alignment: .topLeading)
-                    .offset(x: drawer.shellRect.minX + 12, y: drawer.coverTop + 16)
+                    let lip = InspectorDrawerCoverShape(lipDepth: drawer.lipDepth).path(in: coverRect)
+                    lip.fill(ClipFlowPalette.inspectorCover(for: textColorScheme))
+                    lip.fill(LinearGradient(colors: [.white.opacity(textColorScheme == .dark ? 0.045 : 0.34), .clear],
+                                            startPoint: .top, endPoint: .bottom))
+                    lip.stroke(FolioTheme.strongHairline(for: textColorScheme).opacity(0.52), lineWidth: 0.85)
+                    footer
+                        .scaleEffect(x: 1, y: inkScaleY)
+                        .opacity(bodyOpacity)
+                        .allowsHitTesting(frame.contentOpacity > 0.8)
+                        .accessibilityHidden(frame.contentOpacity <= 0.8)
+                        .offset(x: drawer.shellRect.minX + inset, y: drawer.coverTop + 16)
                 }
                 .frame(width: contentWidth, height: height, alignment: .topLeading)
                 // Flatten text into the cover before masking. Without this, button titles
                 // stay in a second layer and the live window shows empty pills.
                 .compositingGroup()
                 .mask(InspectorDrawerCoverShape(lipDepth: drawer.lipDepth).path(in: coverRect))
+                .offset(y: lipTravel)
                 .opacity(coverOpacity)
             }
             .scaleEffect(x: transform.scaleX, y: transform.scaleY, anchor: .center)
@@ -234,163 +244,165 @@ struct LibraryInspectorOverlay: View {
             }
         }
         .onChangeBackward(of: item.id) {
-            showsInfo = false; copyFeedback = nil; showsMarkdownPreview = false; codeLanguage = "自动识别"; confirmsDelete = false
+            showsInfo = false
+            copyFeedback = nil
+            showsMarkdownPreview = false
+            codeLanguage = "自动识别"
+            deleteTarget = nil
         }
-        .confirmationDialog("删除这条剪贴卡片？", isPresented: $confirmsDelete, titleVisibility: .visible) {
+        .confirmationDialog("删除这条剪贴卡片？", isPresented: Binding(
+            get: { deleteTarget != nil },
+            set: { if !$0 { deleteTarget = nil } }
+        ), titleVisibility: .visible, presenting: deleteTarget) { target in
             Button("删除卡片", role: .destructive) {
-                store.delete(item.id)
+                guard item.id == target.id, store.item(withID: target.id) != nil else { return }
+                store.delete(target.id)
                 onClose()
             }
             Button("取消", role: .cancel) {}
-        } message: {
-            Text("「\(item.title)」将被永久移除，此操作不能撤销。")
+        } message: { target in
+            Text(target.isSensitive ? "将删除此条受保护记录。此操作不能撤销。" : "「\(target.title)」将被永久移除，此操作不能撤销。")
         }
     }
 
-    private var drawerHeader: some View {
-            HStack(alignment: .top, spacing: ClipFlowLayout.space12) {
+    private func drawerHeader(table: SpreadsheetPreviewGrid?, usesRenderer: Bool, markdown: Bool, secondRow: Bool) -> some View {
+        let title = markdown && item.title == item.kind.label ? "Markdown" : heading(isTable: table != nil)
+        let metadata = headerMetadata(title: title, table: table)
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
                 AppIconBadgeView(item: item, size: 28)
-                    .padding(.top, 2)
-                VStack(alignment: .leading, spacing: ClipFlowLayout.space4) {
-                    HStack(spacing: ClipFlowLayout.space8) {
-                        Text(heading)
-                            .font(.system(size: 16, weight: .semibold))
-                            .lineLimit(1)
-                        Text(SpreadsheetPreview.typeLabel(for: item))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(item.kind.labelColor(for: textColorScheme))
-                            .padding(.horizontal, ClipFlowLayout.space8)
-                            .padding(.vertical, ClipFlowLayout.space4)
-                            .background(item.kind.tint.opacity(0.12), in: Capsule())
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(title)
+                            .font(.system(size: ClipFlowType.sectionTitle, weight: .semibold))
+                            .lineLimit(1).help(title)
+                        if item.pinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: ClipFlowType.mono))
+                                .foregroundStyle(ClipCategory.pinned.labelColor(for: textColorScheme))
+                                .accessibilityLabel("已置顶")
+                        }
                     }
-                    Text(headerMetadata)
-                        .font(.system(size: 11))
+                    Text(metadata)
+                        .font(.system(size: ClipFlowType.meta))
                         .foregroundStyle(ClipFlowPalette.secondaryText(for: textColorScheme))
-                        .lineLimit(2).help(headerMetadata)
+                        .lineLimit(1).help(metadata)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if usesRenderer && !secondRow {
+                    formatControls(markdown: markdown)
+                }
                 Button(action: onClose) {
-                    Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
-                        .frame(width: 28, height: 28)
-                        .background(Color.primary.opacity(0.05), in: Circle())
+                    HStack(spacing: 5) {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                        if contentWidth >= 320 { Text("Esc") }
+                    }
                 }
-                .buttonStyle(.plain).background(InspectorFrameReader(name: "ClipFlowInspector.close")).help("关闭详情").accessibilityLabel("关闭详情")
+                .buttonStyle(FolioButtonStyle(prominence: .secondary, height: 30, horizontalPadding: 9))
+                .fixedSize()
+                .background(InspectorFrameReader(name: "ClipFlowInspector.close"))
+                .help("关闭详情，返回卡片 (Esc)")
+                .accessibilityLabel("关闭详情")
             }
+            if secondRow {
+                HStack(spacing: 8) { formatControls(markdown: true, expanded: true) }
+            }
+        }
     }
 
-    @ViewBuilder private var drawerPreview: some View {
-            let displayText = item.isImage ? "" : store.displayFullText(for: item)
-            let preRendered: PreRenderedCode? = (!item.isImage && (!item.isSensitive || store.isRevealed(item)))
-                ? DetailTextPrewarmer.shared.cached(for: item, text: displayText, language: codeLanguage)
-                : nil
+    @ViewBuilder private func formatControls(markdown: Bool, expanded: Bool = false) -> some View {
+        if markdown {
+            ClipFlowPillPicker(
+                options: MarkdownDisplay.allCases,
+                selection: Binding(
+                    get: { showsMarkdownPreview ? MarkdownDisplay.preview : .source },
+                    set: { showsMarkdownPreview = $0 == .preview }
+                ),
+                accessibilityTitle: "显示方式",
+                width: contentWidth < 320 ? 112 : 128,
+                height: 28,
+                title: \.title,
+                optionAccessibilityLabel: \.title,
+                accessibilityIdentifier: \.accessibilityIdentifier
+            )
+        }
+        if expanded { Spacer(minLength: 0) }
+        if !markdown || !showsMarkdownPreview {
+            Picker("代码语言", selection: $codeLanguage) {
+                ForEach(DetailTextFormat.languages, id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 108)
+            .help("选择代码高亮语言")
+        }
+    }
 
-            if item.isImage {
-                let imageHeight = max(140, drawerBodyHeight - 8)
-                Group {
-                    if (!item.isSensitive || store.isRevealed(item)), let url = store.imageURL(for: item) {
-                        ZoomableDetailImage(
-                            url: url,
-                            fillsHeight: false,
-                            placeholder: store.cachedImagePreview(for: item),
-                            canvasBackground: unifiedWellNSColor
-                        )
-                        .frame(maxWidth: .infinity)
-                        .frame(height: imageHeight)
-                        .clipShape(RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
-                                .strokeBorder(FolioTheme.hairline(for: textColorScheme), lineWidth: 1)
-                        )
-                    } else {
-                        ClipThumbnailView(store: store, item: item, height: imageHeight,
-                            cornerRadius: ClipFlowLayout.rowRadius,
-                            showsDimensionLabel: false, contentMode: .fit, insetPreview: true)
-                    }
+    @ViewBuilder private func drawerPreview(text: String, grid: SpreadsheetPreviewGrid?, usesRenderer: Bool,
+                                            markdown: Bool, height: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
+        Group {
+            if concealed {
+                SoftEdgeScrollView(showsEdgeEffects: false) {
+                    ProtectedPaperFace(item: item, store: store, isQuickPaste: onOpenProtected != nil, compact: height < 156)
+                        .frame(minHeight: height)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            } else if let grid = tableGrid, showsTableGrid {
+            } else if item.isImage {
+                if let url = store.imageURL(for: item) {
+                    ZoomableDetailImage(
+                        url: url,
+                        fillsHeight: false,
+                        placeholder: store.cachedImagePreview(for: item),
+                        canvasBackground: unifiedWellNSColor
+                    )
+                } else {
+                    ClipThumbnailView(store: store, item: item, height: height,
+                        cornerRadius: ClipFlowLayout.rowRadius,
+                        showsDimensionLabel: false, contentMode: .fit, insetPreview: true)
+                }
+            } else if let grid {
                 SpreadsheetGridView(grid: grid, style: .detail)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .frame(height: previewHeight)
-                    .padding(.bottom, ClipFlowLayout.space8)
-                    .background(unifiedWellColor,
-                        in: RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous))
-                    .clipShape(RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
-                            .strokeBorder(FolioTheme.hairline(for: textColorScheme), lineWidth: 1)
-                    )
-            } else if item.kind == .code || markdownAvailable {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        if markdownAvailable {
-                            ClipFlowPillPicker(
-                                options: MarkdownDisplay.allCases,
-                                selection: Binding(
-                                    get: { showsMarkdownPreview ? MarkdownDisplay.preview : .source },
-                                    set: { showsMarkdownPreview = $0 == .preview }
-                                ),
-                                accessibilityTitle: "显示方式",
-                                width: 148,
-                                height: 28,
-                                title: \.title,
-                                optionAccessibilityLabel: \.title,
-                                accessibilityIdentifier: \.accessibilityIdentifier
-                            )
-                        }
-                        Spacer(minLength: 4)
-                        if !showsMarkdownPreview {
-                            Picker("代码语言", selection: $codeLanguage) {
-                                ForEach(DetailTextFormat.languages, id: \.self) { Text($0).tag($0) }
-                            }
-                            .labelsHidden().frame(maxWidth: 130)
-                        }
-                    }
-                    let rendererHeight = max(64, previewHeight - 32)
-                    ZStack(alignment: .topLeading) {
-                        // Instant 0ms pre-rendered native underlay eliminates any WebView boot flash
-                        if let preRendered, showsMarkdownPreview, let blocks = preRendered.markdownBlocks, !blocks.isEmpty {
-                            NativeMarkdownDocumentView(blocks: blocks, dark: textColorScheme == .dark)
-                                .padding(14)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        } else if let preRendered {
-                            Text(textColorScheme == .dark ? preRendered.dark : preRendered.light)
-                                .font(.system(size: 12, weight: .regular, design: .monospaced))
-                                .lineSpacing(4)
-                                .padding(14)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        }
-                        DetailTextRenderer(text: displayText,
-                            markdown: showsMarkdownPreview,
-                            language: markdownAvailable && item.kind != .code && codeLanguage == "自动识别" ? "markdown" : codeLanguage,
-                            dark: textColorScheme == .dark)
-                    }
-                    .frame(height: rendererHeight)
-                    .background(unifiedWellColor)
-                    .clipShape(RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
-                            .strokeBorder(FolioTheme.hairline(for: textColorScheme), lineWidth: 1)
-                    )
-                    .padding(.bottom, ClipFlowLayout.space8)
-                }
+            } else if usesRenderer {
+                codePreview(text: text, markdown: markdown)
             } else {
                 SoftEdgeScrollView(showsEdgeEffects: false) {
-                    Text(displayText)
-                        .font(.system(size: item.kind == .code ? 12 : 13, weight: .regular,
-                            design: item.kind == .code || showsSpreadsheetText ? .monospaced : .default))
+                    Text(text)
+                        .foregroundStyle(FolioTheme.paperInk)
+                        .font(.system(size: 13, weight: .regular, design: showsSpreadsheetText ? .monospaced : .default))
                         .lineSpacing(4)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
                 }
-                .frame(height: previewHeight)
-                .background(unifiedWellColor, in: RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClipFlowLayout.rowRadius, style: .continuous)
-                        .strokeBorder(FolioTheme.hairline(for: textColorScheme), lineWidth: 1)
-                )
             }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(item.isImage || grid != nil ? unifiedWellColor : FolioTheme.paperWell(code: item.kind == .code, scheme: textColorScheme))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(FolioTheme.hairline(for: textColorScheme), lineWidth: 1))
+    }
+
+    private func codePreview(text: String, markdown: Bool) -> some View {
+        let preRendered = DetailTextPrewarmer.shared.cached(for: item, text: text, language: codeLanguage)
+        let preview = markdown && showsMarkdownPreview
+        return ZStack(alignment: .topLeading) {
+            // Instant 0ms pre-rendered native underlay eliminates any WebView boot flash
+            if let preRendered, preview, let blocks = preRendered.markdownBlocks, !blocks.isEmpty {
+                NativeMarkdownDocumentView(blocks: blocks, dark: textColorScheme == .dark)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else if let preRendered {
+                Text(textColorScheme == .dark ? preRendered.dark : preRendered.light)
+                    .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .lineSpacing(4)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            DetailTextRenderer(text: text, markdown: preview,
+                language: markdown && item.kind != .code && codeLanguage == "自动识别" ? "markdown" : codeLanguage,
+                dark: textColorScheme == .dark)
+        }
     }
 
     private var offersExcelInsert: Bool {
@@ -401,12 +413,72 @@ struct LibraryInspectorOverlay: View {
         InspectorCommands.actions(
             pinned: item.pinned,
             canSaveSnippet: SnippetLibrary.canSave(item),
-            showsReveal: item.privacy != .standard,
+            showsReveal: item.privacy != .standard || item.needsExplicitReveal,
             revealed: store.isRevealed(item),
             hasRichText: PlainTextPaste.hasRichText(item),
             hasOriginalTypes: SpreadsheetClipboard.hasOriginalTypes(item),
             offersExcelInsert: offersExcelInsert
         )
+    }
+
+    private var drawerFooter: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if showsInfo {
+                drawerInfo
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 6)))
+            }
+            if let copyFeedback {
+                Text(copyFeedback)
+                    .font(.system(size: ClipFlowType.meta))
+                    .foregroundStyle(ClipFlowPalette.secondaryText(for: textColorScheme))
+                    .lineLimit(1).help(copyFeedback)
+            }
+            if item.isSensitive {
+                HStack(spacing: 6) {
+                    Label(item.autoExpire ? "仅存本机 · 自动过期" : "受保护 · 仅存本机", systemImage: "lock.shield")
+                        .font(.system(size: ClipFlowType.meta, weight: .medium))
+                        .foregroundStyle(ClipCategory.protected.labelColor(for: textColorScheme))
+                    if item.autoExpire && item.expiresAt != nil { ExpiryCountdownRing(item: item, compact: true) }
+                    Spacer(minLength: 0)
+                    infoButton
+                }
+                drawerActions
+            } else {
+                HStack(spacing: 8) {
+                    drawerActions
+                    infoButton
+                }
+            }
+        }
+        .frame(width: previewWidth, alignment: .leading)
+        .padding(.bottom, 12)
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: InspectorFooterHeightKey.self, value: proxy.size.height + 16)
+        })
+    }
+
+    private var infoButton: some View {
+        Button {
+            withAnimation(reduceMotion ? nil : ClipFlowMotion.selection) { showsInfo.toggle() }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "info.circle").font(.system(size: 13, weight: .medium))
+                if contentWidth >= 320 {
+                    Text("更多信息").font(.system(size: ClipFlowType.meta, weight: .medium))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: ClipFlowType.mono, weight: .semibold))
+                        .rotationEffect(.degrees(showsInfo ? 180 : 0))
+                }
+            }
+            .foregroundStyle(showsInfo ? FolioTheme.sageAccent(for: textColorScheme)
+                             : ClipFlowPalette.secondaryText(for: textColorScheme))
+            .frame(minWidth: 30, minHeight: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).fixedSize()
+        .background(InspectorFrameReader(name: "ClipFlowInspector.info"))
+        .help(showsInfo ? "收起更多信息" : "查看隐私、存储和保留策略")
+        .accessibilityLabel(showsInfo ? "收起更多信息" : "展开更多信息")
     }
 
     private var drawerActions: some View {
@@ -419,15 +491,36 @@ struct LibraryInspectorOverlay: View {
     }
 
     private func commandButton(_ command: InspectorCommand, action: (() -> Void)? = nil) -> some View {
-        InspectorCommandButton(
-            command: command,
-            fill: command.isPrimary ? FolioTheme.primaryAccent(for: textColorScheme) : palette.rowFill,
-            foreground: command.isPrimary ? .white : Color.primary,
-            border: command.isPrimary ? .clear : FolioTheme.hairline(for: textColorScheme),
+        let locked = item.needsExplicitReveal
+        let transfer = command.id == .copy || command.id == .paste
+        var face = command
+        if locked {
+            face.isPrimary = command.id == .reveal
+            if transfer { face.title = "" }
+            if command.id == .reveal {
+                let legacy = store.isLegacyLocked(item)
+                if onOpenProtected != nil {
+                    face.title = "在活页夹中查看"
+                    face.symbol = "rectangle.stack"
+                    face.help = "打开活页夹，保持内容隐藏"
+                } else {
+                    face.title = legacy ? "导入旧记录" : "显示内容"
+                    face.symbol = legacy ? "lock.open" : "eye"
+                    face.help = legacy ? "只导入这条记录，系统可能单独询问授权" : "显示这条记录"
+                }
+                face.accessibilityLabel = face.title
+            }
+        }
+        return InspectorCommandButton(
+            command: face,
+            fill: face.isPrimary ? FolioTheme.primaryAccent(for: textColorScheme) : palette.rowFill,
+            foreground: face.isPrimary ? .white : Color.primary,
+            border: face.isPrimary ? .clear : FolioTheme.hairline(for: textColorScheme),
             action: {
                 if let action { action() } else { perform(command) }
             }
         )
+        .disabled((locked && transfer) || (command.id == .reveal && store.unlockingItemID != nil))
     }
 
     private func showOverflowMenu() {
@@ -468,8 +561,7 @@ struct LibraryInspectorOverlay: View {
         case .insertRight:
             perform(.init(id: .insertRight, title: action.title, symbol: action.symbol, accessibilityLabel: action.title))
         case .delete:
-            store.delete(item.id)
-            onClose()
+            deleteTarget = item
         }
     }
 
@@ -486,7 +578,9 @@ struct LibraryInspectorOverlay: View {
         case .saveSnippet:
             store.requestSaveSnippet(fromItemID: item.id)
         case .reveal:
-            store.toggleReveal(item.id)
+            if item.needsExplicitReveal, let onOpenProtected { onOpenProtected(); return }
+            if store.isLegacyLocked(item) { store.requestReveal(item, importLegacy: true) }
+            else { store.toggleReveal(item.id) }
         case .copyOriginal:
             let copied = ClipFlowRuntime.shared.copyOriginalToClipboard(item)
             copyFeedback = copied ? "已放回剪贴板，未粘贴" : store.lastCaptureStatus
@@ -508,23 +602,41 @@ struct LibraryInspectorOverlay: View {
     }
 
     private var drawerInfo: some View {
-            DisclosureGroup("更多信息", isExpanded: $showsInfo) {
-                VStack(alignment: .leading, spacing: 6) {
-                    infoRow("隐私级别", value: item.privacy.label)
-                    infoRow("存储方式", value: item.localOnly ? "仅本地保存" : "普通本地历史")
-                    infoRow("保留策略", value: item.autoExpire ? "复制 5 分钟后删除" : "手动清理")
-                }
-                .font(.system(size: 11)).padding(.top, 8)
-            }
-            .font(.system(size: 11)).foregroundStyle(ClipFlowPalette.secondaryText(for: textColorScheme))
+        let info = PaperRecordInfo(item: item, transient: store.transientPrivateIDs.contains(item.id))
+        return VStack(spacing: 6) {
+            infoRow("隐私级别", value: item.privacy.label)
+            infoRow("存储方式", value: info.storage)
+            infoRow("保留策略", value: info.retention)
+        }
+        .font(.system(size: ClipFlowType.meta, weight: .medium))
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(FolioTheme.recessedWell(for: textColorScheme), in: RoundedRectangle(cornerRadius: 9))
     }
 
-    private var headerMetadata: String {
+    private func heading(isTable: Bool) -> String {
+        if concealed { return "受保护的敏感内容" }
+        if isTable && item.title == item.kind.label { return SpreadsheetPreview.tableLabel }
+        if item.kind == .code, item.title == item.kind.label, codeLanguage == "自动识别",
+           let language = item.labels.first(where: { $0 != item.sourceApp && DetailTextFormat.languages.contains($0.lowercased()) }) {
+            return "\(language) 代码"
+        }
+        return item.title
+    }
+
+    private func headerMetadata(title: String, table: SpreadsheetPreviewGrid?) -> String {
         var labels = [item.sourceApp, item.timeLabel]
-        if let dim = item.imageDimensionText, !labels.contains(dim) {
+        guard !concealed else { return labels.joined(separator: " · ") }
+        if let table {
+            labels.append("\(table.rows.count + table.omittedRowCount) 行 × \(table.columnCount + table.omittedColumnCount) 列")
+            return labels.joined(separator: " · ")
+        }
+        if let dim = item.imageDimensionText, !title.contains(dim) {
             labels.append(dim)
         }
-        for label in item.labels where !label.isEmpty && !labels.contains(label) {
+        let type = item.kind.label
+        if title != "Markdown" && !title.contains(type) && !labels.contains(type) { labels.append(type) }
+        for label in item.labels where !label.isEmpty && !title.contains(label) && !labels.contains(label)
+            && (title != "Markdown" || (label != "文本" && label != "长文本")) {
             labels.append(label)
         }
         return labels.joined(separator: " · ")

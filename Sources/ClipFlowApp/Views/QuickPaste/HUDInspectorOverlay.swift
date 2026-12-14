@@ -9,6 +9,7 @@ struct HUDInspectorOverlay: View {
     let onClose: () -> Void
     let onPaste: () -> Void
     var onPastePlain: (() -> Void)? = nil
+    var onOpenProtected: (() -> Void)? = nil
 
     var body: some View {
         GeometryReader { proxy in
@@ -17,6 +18,7 @@ struct HUDInspectorOverlay: View {
                 LibraryInspectorOverlay(item: item, store: store,
                     palette: .resolve(for: colorScheme), maxHeight: max(280, proxy.size.height - 12),
                     contentWidth: cardWidth, onPasteAction: onPaste, onPastePlainAction: onPastePlain,
+                    onOpenProtected: onOpenProtected,
                     sourceRectInWindow: sourceRectInWindow, motion: motion, onClose: onClose)
                     .frame(width: cardWidth)
                     .padding(6)

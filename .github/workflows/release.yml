@@ -1,15 +1,19 @@
-name: Release candidate
+name: Publish Release
 
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  build-and-release:
+  build:
     runs-on: macos-15
     env:
       # The fixed local signing key stays on the developer's Mac.
@@ -19,6 +23,11 @@ jobs:
         shell: /bin/zsh {0}
 
     steps:
+      - name: Validate version
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ '^v[0-9]+[.][0-9]+[.][0-9]+$' ]] || exit 2
+          echo "CLIPFLOW_BUILD_NUMBER=$((45 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+
       - name: Check out repository
         uses: actions/checkout@v4
 
@@ -40,17 +49,72 @@ jobs:
           fi
           xcrun swift test
 
-      # Ad-hoc packages are for isolated QA only. Never replace an existing release.
       - name: Build and verify candidate disks
         run: |
           set -euo pipefail
           zsh scripts/build_release_dmg.sh "$GITHUB_REF_NAME"
           zsh scripts/verify_release.sh "$GITHUB_REF_NAME" local
 
-      - name: Store test artifacts only
+      - name: Store verified packages
         uses: actions/upload-artifact@v4
         with:
-          name: ClipFlow-qa-${{ github.sha }}
+          name: ClipFlow-${{ github.sha }}
           path: dist/release/*.dmg*
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ClipFlow-${{ github.sha }}
+          path: dist/release
+      - name: Publish verified DMGs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          repo="$GITHUB_REPOSITORY"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ "$(gh api "repos/$repo/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]] || exit 1
+          files=()
+          for arch in arm64 x86_64 universal; do
+            file="dist/release/ClipFlow-$tag-$arch.dmg"
+            [[ -s "$file" && -s "$file.sha256" ]] || exit 1
+            [[ "$(shasum -a 256 "$file")" == "$(cat "$file.sha256")" ]] || exit 1
+            files+=("$file" "$file.sha256")
+          done
+          notice='下载 DMG：Apple 芯片选 arm64，Intel 选 x86_64，不确定时选 universal。安装包使用临时签名，未经 Apple 公证；更新后可能需要重新授权。'
+          if gh release view "$tag" -R "$repo" --json assets,isDraft > existing.json; then
+            missing=()
+            for file in "${files[@]}"; do
+              if jq -e --arg name "${file##*/}" 'any(.assets[]; .name == $name)' existing.json >/dev/null; then
+                hash=$(shasum -a 256 "$file" | awk '{print $1}')
+                jq -e --arg name "${file##*/}" --arg hash "sha256:$hash" \
+                  'any(.assets[]; .name == $name and .digest == $hash)' existing.json
+              else
+                missing+=("$file")
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "$tag" -R "$repo" "${missing[@]}"
+            fi
+            if jq -e .isDraft existing.json >/dev/null; then
+              gh release edit "$tag" -R "$repo" --draft=false
+            fi
+          else
+            gh release create "$tag" -R "$repo" --verify-tag --title "ClipFlow $tag" \
+              --generate-notes --notes "$notice" "${files[@]}"
+          fi
+          gh api "repos/$repo/releases/tags/$tag" > published.json
+          for file in "${files[@]}"; do
+            digest=$(shasum -a 256 "$file" | awk '{print $1}')
+            jq -e --arg name "${file##*/}" --arg hash "sha256:$digest" \
+              'any(.assets[]; .name == $name and .digest == $hash)' published.json
+          done
